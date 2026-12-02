@@ -457,11 +457,32 @@ class PreparedDecoder:
         self.half_tokens = half if self.pipelined_prefill else 0
         self.row_shard_dma = False
         self.shard_tokens = 0
+        self._shard_offset_a = 0
+        self._shard_offset_b = 0
         self.shard_rows_a = self.shard_rows_b = None
         self.row_shard_ops = []
         self._row_shard_ctx_gather_0 = self._row_shard_ctx_gather_1 = None
         self._row_shard_final_res_gather_0 = self._row_shard_final_res_gather_1 = None
         self._row_shard_final_hidden_gather_0 = self._row_shard_final_hidden_gather_1 = None
+        self._final_row_reduce = None
+        self._final_row_runtime = barrier_runtime if barrier_runtime is not None else runtime
+        self._final_row_coordinator = coordinator
+        self._final_row_name = f"{name}.final_row_reduce"
+        from .decoder_state import PreparedDecoderState
+
+        self._single_row_final_mixer = (
+            self.sample
+            and scoring is None
+            and isinstance(state, PreparedDecoderState)
+            and state.mode == "prefill"
+            and state.rows == 1
+            and state.tokens > 1
+        )
+        self._single_row_residual = (
+            self._single_row_final_mixer
+            and residual_output is None
+            and layer_outputs is None
+        )
         ffn_pack_sh = ffn_pack_full = None
         if (
             self.pipelined_prefill
@@ -495,6 +516,8 @@ class PreparedDecoder:
                 self.row_shard_dma = True
                 self.shard_tokens = candidate_shard
                 s0 = shard.rank * candidate_shard
+                self._shard_offset_a = s0
+                self._shard_offset_b = half + s0
                 self.shard_rows_a = persistent_copy(
                     torch.arange(s0, s0 + candidate_shard, dtype=torch.int64, device=dev)
                 )
@@ -721,18 +744,28 @@ class PreparedDecoder:
             layer1_hc = self.layers[1][0]
             self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
         if self.sample:
-            final_hc_scratch = (
-                replace(layer_scratch.hyperconnection.rows(self.shard_tokens),
-                        block_input=layer_scratch.hidden[:self.shard_tokens])
-                if self.row_shard_dma else replace(scratch.hyperconnection, block_input=scratch.hidden)
-            )
-            final_priming_res = layer_scratch.residual[:self.shard_tokens] if self.row_shard_dma else scratch.residual
+            if self._single_row_final_mixer:
+                final_hc_scratch = replace(scratch.hyperconnection.rows(1), block_input=scratch.hidden[:1])
+                final_priming_res = scratch.residual[:1]
+                final_runtime = self._final_row_runtime
+            elif self.row_shard_dma:
+                final_hc_scratch = replace(
+                    layer_scratch.hyperconnection.rows(self.shard_tokens),
+                    block_input=layer_scratch.hidden[:self.shard_tokens],
+                )
+                final_priming_res = layer_scratch.residual[:self.shard_tokens]
+                final_runtime = runtime
+            else:
+                final_hc_scratch = replace(scratch.hyperconnection, block_input=scratch.hidden)
+                final_priming_res = scratch.residual
+                final_runtime = runtime
             self.final_mixer = PreparedHyperconnection(
                 language.hyper_connection_mixer, final_hc_scratch, priming_state=final_priming_res,
-                session=session, name=f"{name}.final_mixer", runtime=runtime, coordinator=coordinator,
+                session=session, name=f"{name}.final_mixer", runtime=final_runtime, coordinator=coordinator,
             )
         else:
             self.final_mixer = None
+        emit_final_mlp_norm = self.sample and not self._single_row_final_mixer
         if self.use_fused_gr_allreduce:
             for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
                 if mlp_hc is None:
@@ -755,7 +788,7 @@ class PreparedDecoder:
                     steering_strength=layer_steering.strength if has_layer_steering else 0.0,
                     release_dependents=True,
                 )
-                emit_mlp_norm = index != 0 and (self.sample or index + 1 < len(self.layers))
+                emit_mlp_norm = index != 0 and (emit_final_mlp_norm or index + 1 < len(self.layers))
                 following = (
                     (self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer)
                     if emit_mlp_norm else None
@@ -784,7 +817,7 @@ class PreparedDecoder:
                 )
                 attn_hc.prepare_combine_norm(mlp_hc, priming_state=priming_res,
                     session=session, name=f"{name}.layer{index}.attn_combine_norm")
-                if index != 0 and (self.sample or index + 1 < len(self.layers)):
+                if index != 0 and (emit_final_mlp_norm or index + 1 < len(self.layers)):
                     following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                     mlp_hc.prepare_combine_norm(following, priming_state=priming_res,
                         session=session, name=f"{name}.layer{index}.mlp_combine_norm")
@@ -805,14 +838,14 @@ class PreparedDecoder:
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.ctx_gather.0")
             self._row_shard_ctx_gather_1 = PreparedGatherShards(sh_hidden, layer_scratch.hidden,
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.ctx_gather.1")
-            if not self.last_layer_cache_only:
+            if not self.last_layer_cache_only and not self._single_row_residual:
                 self._row_shard_final_res_gather_0 = PreparedChunkedGatherShards(
                     layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.0")
                 self._row_shard_final_res_gather_1 = PreparedChunkedGatherShards(
                     layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.1")
-            if self.sample:
+            if self.sample and not self._single_row_final_mixer:
                 self._row_shard_final_hidden_gather_0 = PreparedGatherShards(
                     sh_hidden, layer_scratch.hidden,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_hidden_gather.0")
@@ -829,7 +862,7 @@ class PreparedDecoder:
                     workspaces.register_parallel(ops.ag_ffn_0.gather.plan, attn_cn)
                     if "combine_norm" in mlp_hc.plans:
                         workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
-                    if index == len(self.layers) - 1 and self.final_mixer is not None:
+                    if index == len(self.layers) - 1 and self.final_mixer is not None and not self._single_row_final_mixer:
                         for plan in _hc_plans(self.final_mixer):
                             workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, plan)
                 if index >= 2:
@@ -855,10 +888,17 @@ class PreparedDecoder:
                     for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
                         workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
         if self.sample:
-            state.prepare_hidden(scratch.hidden, scratch.sample_hidden)
+            state.prepare_hidden(
+                scratch.hidden[:1] if self._single_row_final_mixer else scratch.hidden,
+                scratch.sample_hidden,
+                **({"single_row": True} if self._single_row_final_mixer else {}),
+            )
         else:
             state.prepare_rope_delta()
-        state.prepare_residual(scratch.residual)
+        state.prepare_residual(
+            scratch.residual[:1] if self._single_row_residual else scratch.residual,
+            **({"single_row": True} if self._single_row_residual else {}),
+        )
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
@@ -960,6 +1000,25 @@ class PreparedDecoder:
         ):
             if op is not None:
                 op.functional(session=session)
+        # Defer 20 KB single-row reduce declaration until functional() so classic MTP
+        # attaching residual_output before functional() never leaves an orphaned collective.
+        if (
+            self.row_shard_dma
+            and self._row_shard_final_res_gather_0 is None
+            and self._single_row_residual
+            and self.residual_output is None
+            and self._final_row_reduce is None
+            and self._final_row_runtime is not None
+        ):
+            from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+            row_in = self.scratch.residual[:1]
+            row_out = torch.empty_like(row_in)
+            self._final_row_reduce = PreparedAllReduce(
+                row_in, row_out, runtime=self._final_row_runtime,
+                session=session, coordinator=self._final_row_coordinator,
+                name=self._final_row_name,
+            ).functional(session=session)
         self.ple.functional(session=session)
         if self.final_mixer is not None:
             self.final_mixer.functional(session=session)
@@ -1110,7 +1169,7 @@ class PreparedDecoder:
             elif index < last_layer:
                 pending_prev = (cr_mlp_1, mlp_hc, p_mlp_b, res_a, mlp_a, mlp_inj_a, res_b, mlp_inj_b)
             else:
-                if self.sample:
+                if self.sample and not getattr(self, "_single_row_final_mixer", False):
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                     mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b, mlp_inj_b)
@@ -1289,7 +1348,7 @@ class PreparedDecoder:
                     next_dep = (feat_b,)
                 p_ag_att_b = next_ops.ag_att_1.start(mixed_b_sh, dependencies=next_dep, clone=False)
             else:
-                if self.sample:
+                if self.sample and not getattr(self, "_single_row_final_mixer", False):
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a_sh, mlp_inj_a)
                     hidden_a_sh, _ = self.final_mixer.mix_runtime(res_a, norm_a)
                     mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, hidden_a_sh)
@@ -1317,9 +1376,23 @@ class PreparedDecoder:
                         self.context_layers.index(index) * 2560,
                     )
                     sync_dep = (feat_b,)
-                res_a_full = self._row_shard_final_res_gather_0(res_a, dependencies=sync_dep)
-                res_b_full = self._row_shard_final_res_gather_1(res_b, dependencies=(res_a_full,))
-                residual = torch.cat((res_a_full, res_b_full), dim=0)
+                if getattr(self, "_final_row_reduce", None) is not None:
+                    has_tokens = runtime.gdn.query_start_loc[1:2] > 0
+                    last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(min=0).long()
+                    in_a = has_tokens & (last_idx >= self._shard_offset_a) & (last_idx < self._shard_offset_a + self.shard_tokens)
+                    in_b = has_tokens & (last_idx >= self._shard_offset_b) & (last_idx < self._shard_offset_b + self.shard_tokens)
+                    idx_a = (last_idx - self._shard_offset_a).clamp(0, self.shard_tokens - 1)
+                    idx_b = (last_idx - self._shard_offset_b).clamp(0, self.shard_tokens - 1)
+                    local_row = torch.where(
+                        in_a[:, None],
+                        res_a.index_select(0, idx_a),
+                        torch.where(in_b[:, None], res_b.index_select(0, idx_b), 0),
+                    )
+                    residual = self._final_row_reduce(local_row, dependencies=sync_dep)
+                else:
+                    res_a_full = self._row_shard_final_res_gather_0(res_a, dependencies=sync_dep)
+                    res_b_full = self._row_shard_final_res_gather_1(res_b, dependencies=(res_a_full,))
+                    residual = torch.cat((res_a_full, res_b_full), dim=0)
         return residual, final_hidden
 
     def __call__(self, runtime):
@@ -1440,7 +1513,8 @@ class PreparedDecoder:
                         )
                         if mlp_reduce is not None:
                             block = mlp_reduce(block)
-                    if index == 0 or (not self.sample and index + 1 == len(self.layers)):
+                    emit_final_norm = self.sample and not getattr(self, "_single_row_final_mixer", False)
+                    if index == 0 or (not emit_final_norm and index + 1 == len(self.layers)):
                         residual = mlp_hc.combine_runtime(residual, block, injection)
                         normalized = None
                     else:
@@ -1454,11 +1528,21 @@ class PreparedDecoder:
             if self.completion_recorder is not None:
                 self.completion_recorder()
             return None, None, DecoderAuxiliary(residual, None if capture is None else capture[0]), records
-        if hidden is None:
-            hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
+        if getattr(self, "_single_row_final_mixer", False):
+            if residual.shape[0] == 1:
+                single_res = residual
+            else:
+                last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(min=0).long()
+                single_res = residual.index_select(0, last_idx)
+            hidden, _ = self.final_mixer.mix_runtime(single_res, None)
+            finish_residual = single_res if getattr(self, "_single_row_residual", False) else residual
+        else:
+            if hidden is None:
+                hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
+            finish_residual = residual
         if self.scoring is not None:
             self.scoring(hidden)
-        sample = self.state.finish_runtime(runtime, hidden, residual)
+        sample = self.state.finish_runtime(runtime, hidden, finish_residual)
         logits = self.lm_head(sample)
         if self.sampler is not None:
             self.sampler.run(logits)
