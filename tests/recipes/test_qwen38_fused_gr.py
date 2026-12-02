@@ -364,6 +364,203 @@ def test_qwen_moe_prequant_forwarding_casts_uint8_only_when_supported():
     assert captured[-1]["prequant_a_values"].shape == (tokens, hidden)
 
 
+def _tp2_prepared_fused_gr_worker(rank: int, port: int, queue):
+    from datetime import timedelta
+    import traceback
+
+    import torch.distributed as dist
+    from b12x.norm.hyperconnection import reference as hc_ref
+    from hyperflare_recipes.components.collectives import (
+        PreparedAllReduce,
+        create_all_reduce_runtime,
+    )
+    from hyperflare_recipes.components.hyperconnection_overlap import (
+        PreparedFusedGrAllReduceCombineNorm,
+    )
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(minutes=2),
+    )
+    runtime = None
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        runtime = create_all_reduce_runtime(
+            dist.group.WORLD, device, max_tokens=64, hidden_size=2560
+        )
+        tokens, hidden = 8, 2560
+        ar_in = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        ar_out = torch.empty_like(ar_in)
+        ar_result = torch.empty_like(ar_in)
+        x_buf = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        a_buf = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        res_buf = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
+        packed_buf = torch.zeros((tokens, 336), dtype=torch.bfloat16, device=device)
+        logits_buf = packed_buf[:, 320:324]
+        nw_buf = torch.ones((4 * hidden,), dtype=torch.float32, device=device)
+        basis_gen = torch.Generator(device="cpu").manual_seed(707)
+        q, _ = torch.linalg.qr(torch.randn((hidden, 2), generator=basis_gen, dtype=torch.float32))
+        basis_cpu = q.T.contiguous()
+        basis_buf = basis_cpu.to(device)
+        tscale_cpu = torch.tensor(
+            [0.0 if i % 2 == 0 else 1.0 for i in range(tokens)], dtype=torch.float32
+        ).unsqueeze(1)
+        tscale_buf = tscale_cpu.to(device)
+        comb_out = torch.empty_like(res_buf)
+        norm_out = torch.empty_like(res_buf)
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="qwen38-fused-gr",
+            workload_schema="tp2-fused-gr-addend-steering",
+            numerical_policy="bf16-fp32",
+            coordinator=coordinator,
+            compile_workers=2,
+        ) as session:
+            # Share the single-channel PCIe runtime between a standalone PreparedAllReduce
+            # (slot_bias=0) and PreparedFusedGrAllReduceCombineNorm (slot_bias=1) to verify
+            # Lamport double-buffer epoch interoperability inside one captured CUDA graph.
+            standalone_ar = PreparedAllReduce(
+                ar_in,
+                ar_out,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name="standalone_ar",
+            ).functional(session=session)
+            op = PreparedFusedGrAllReduceCombineNorm(
+                res_buf,
+                runtime=runtime,
+                session=session,
+                hidden=hidden,
+                streams=4,
+                norm_weight=nw_buf,
+                norm_eps=1e-6,
+                zero_centered=False,
+                emit_norm=True,
+                has_addend=True,
+                steering_basis=basis_buf,
+                steering_strength=0.6,
+                release_dependents=True,
+            ).functional(session=session)
+            session.tune(show_progress=False)
+
+            def forward():
+                ar_result.copy_(standalone_ar(ar_in))
+                c, n = op(
+                    x_buf,
+                    res_buf,
+                    logits_buf,
+                    input_addend=a_buf,
+                    steering_token_scale=tscale_buf,
+                )
+                comb_out.copy_(c)
+                norm_out.copy_(n)
+
+            compiled = compile_forward(forward)
+
+            # Warmup eager compiled execution, then capture and replay across Lamport epochs.
+            gen = torch.Generator().manual_seed(99)
+            ar_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+            x_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+            a_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+            res_cpu = torch.randn((tokens, 4 * hidden), generator=gen, dtype=torch.bfloat16)
+            packed_cpu = torch.randn((tokens, 336), generator=gen, dtype=torch.bfloat16)
+            nw_cpu = torch.randn((4 * hidden,), generator=gen, dtype=torch.float32)
+
+            ar_in.copy_(ar_all[rank])
+            x_buf.copy_(x_all[rank])
+            a_buf.copy_(a_all[rank])
+            res_buf.copy_(res_cpu)
+            packed_buf.copy_(packed_cpu)
+            nw_buf.copy_(nw_cpu)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            compiled()
+            torch.cuda.synchronize(device)
+
+            ar_ref = (ar_all[0].float() + ar_all[1].float()).to(torch.bfloat16)
+            torch.testing.assert_close(ar_result.cpu(), ar_ref, rtol=1e-2, atol=1e-2)
+            comb_ref, norm_ref = hc_ref.fused_allreduce_combine_norm(
+                x_all,
+                res_cpu,
+                packed_cpu[:, 320:324],
+                nw_cpu,
+                streams=4,
+                eps=1e-6,
+                zero_centered=False,
+                emit_norm=True,
+                rank_addends=a_all,
+                steering_basis=basis_cpu,
+                steering_token_scale=tscale_cpu,
+                steering_strength=0.6,
+            )
+            torch.testing.assert_close(comb_out.cpu(), comb_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(norm_out.cpu(), norm_ref, rtol=2e-2, atol=2e-2)
+
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            graph = torch.cuda.CUDAGraph()
+            dist.barrier()
+            with runtime.capture(stream=stream), session.capture(), torch.cuda.graph(graph, stream=stream):
+                compiled()
+            stream.synchronize()
+            session.freeze()
+
+            for step in range(4):
+                gen = torch.Generator().manual_seed(200 + step)
+                ar_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+                x_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+                a_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+                res_cpu = torch.randn((tokens, 4 * hidden), generator=gen, dtype=torch.bfloat16)
+                packed_cpu = torch.randn((tokens, 336), generator=gen, dtype=torch.bfloat16)
+                nw_cpu = torch.randn((4 * hidden,), generator=gen, dtype=torch.float32)
+                ar_in.copy_(ar_all[rank])
+                x_buf.copy_(x_all[rank])
+                a_buf.copy_(a_all[rank])
+                res_buf.copy_(res_cpu)
+                packed_buf.copy_(packed_cpu)
+                nw_buf.copy_(nw_cpu)
+                torch.cuda.synchronize(device)
+                dist.barrier()
+                with torch.cuda.stream(stream):
+                    graph.replay()
+                stream.synchronize()
+                ar_ref = (ar_all[0].float() + ar_all[1].float()).to(torch.bfloat16)
+                torch.testing.assert_close(ar_result.cpu(), ar_ref, rtol=1e-2, atol=1e-2)
+                comb_ref, norm_ref = hc_ref.fused_allreduce_combine_norm(
+                    x_all,
+                    res_cpu,
+                    packed_cpu[:, 320:324],
+                    nw_cpu,
+                    streams=4,
+                    eps=1e-6,
+                    zero_centered=False,
+                    emit_norm=True,
+                    rank_addends=a_all,
+                    steering_basis=basis_cpu,
+                    steering_token_scale=tscale_cpu,
+                    steering_strength=0.6,
+                )
+                torch.testing.assert_close(comb_out.cpu(), comb_ref, rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(norm_out.cpu(), norm_ref, rtol=2e-2, atol=2e-2)
+        queue.put((rank, None))
+    except BaseException:
+        queue.put((rank, traceback.format_exc()))
+    finally:
+        if runtime is not None:
+            runtime.close()
+        dist.destroy_process_group()
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
     or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
@@ -376,7 +573,6 @@ def test_tp2_prepared_fused_gr_allreduce_cuda():
     """End-to-end TP2 SM120 parity for PreparedFusedGrAllReduceCombineNorm."""
     import socket
     import torch.multiprocessing as mp
-    from b12x.norm.hyperconnection import reference as hc_ref
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -384,76 +580,7 @@ def test_tp2_prepared_fused_gr_allreduce_cuda():
 
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-
-    def _worker(rank: int):
-        import torch.distributed as dist
-        from b12x.comm import pcie
-        from b12x.preparation import PreparationSession
-        from hyperflare_recipes.components.hyperconnection_overlap import (
-            PreparedFusedGrAllReduceCombineNorm,
-        )
-
-        torch.cuda.set_device(rank)
-        device = torch.device("cuda", rank)
-        dist.init_process_group(
-            backend="gloo",
-            init_method=f"tcp://127.0.0.1:{port}",
-            rank=rank,
-            world_size=2,
-        )
-        try:
-            runtime = pcie.AllReduce(
-                group=dist.group.WORLD, device=device, max_tokens=64, hidden_size=2560
-            )
-            tokens, hidden = 8, 2560
-            gen = torch.Generator().manual_seed(99)
-            x_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
-            a_all = [torch.randn((tokens, hidden), generator=gen, dtype=torch.bfloat16) for _ in range(2)]
-            res_cpu = torch.randn((tokens, 4 * hidden), generator=gen, dtype=torch.bfloat16)
-            logits_cpu = torch.randn((tokens, 336), generator=gen, dtype=torch.bfloat16)[:, 320:324]
-            nw_cpu = torch.randn((4 * hidden,), generator=gen, dtype=torch.float32)
-
-            with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
-                op = PreparedFusedGrAllReduceCombineNorm(
-                    res_cpu.to(device),
-                    runtime=runtime,
-                    session=session,
-                    hidden=hidden,
-                    streams=4,
-                    norm_weight=nw_cpu.to(device),
-                    norm_eps=1e-6,
-                    zero_centered=False,
-                    emit_norm=True,
-                    has_addend=True,
-                )
-                session.tune()
-                comb, norm = op(
-                    x_all[rank].to(device),
-                    res_cpu.to(device),
-                    logits_cpu.to(device),
-                    input_addend=a_all[rank].to(device),
-                )
-                torch.cuda.synchronize(device)
-                comb_ref, norm_ref = hc_ref.fused_allreduce_combine_norm(
-                    x_all,
-                    res_cpu,
-                    logits_cpu,
-                    nw_cpu,
-                    streams=4,
-                    eps=1e-6,
-                    zero_centered=False,
-                    emit_norm=True,
-                    rank_addends=a_all,
-                )
-                torch.testing.assert_close(comb.cpu(), comb_ref, rtol=2e-2, atol=2e-2)
-                torch.testing.assert_close(norm.cpu(), norm_ref, rtol=2e-2, atol=2e-2)
-            queue.put((rank, None))
-        except BaseException as exc:
-            queue.put((rank, repr(exc)))
-        finally:
-            dist.destroy_process_group()
-
-    mp.spawn(_worker, nprocs=2, join=True)
+    mp.spawn(_tp2_prepared_fused_gr_worker, args=(port, queue), nprocs=2, join=True)
     for _ in range(2):
         rank, err = queue.get()
         assert err is None, f"rank {rank} failed: {err}"
