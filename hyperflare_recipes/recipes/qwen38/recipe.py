@@ -93,9 +93,22 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    kv_cache_dtype: str = param(
+        "float8_e4m3fn",
+        flag="--kv-cache-dtype",
+        choices=("float8_e4m3fn", "nvfp4"),
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="FP8 E4M3",
+        help="main QSA KV cache storage format; nvfp4 packs block-16 E2M1 values with E4M3 scales on SM120/121 while keeping BF16 compressed selector keys",
+        status_label=lambda v: "NVFP4 QSA KV cache" if v == "nvfp4" else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.kv_cache_dtype == "nvfp4":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--kv-cache-dtype nvfp4 requires SM120/121 GPUs")
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > TEXT_GEOMETRY["max_position_embeddings"]
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):

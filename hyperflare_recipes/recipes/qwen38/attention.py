@@ -96,11 +96,12 @@ class QSAState:
 
     @classmethod
     def allocate(cls, *, pages: int, slots: int, device: torch.device,
-                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2) -> QSAState:
+                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2,
+                 kv_dtype: torch.dtype | str = torch.float8_e4m3fn) -> QSAState:
         if pages <= 0 or slots <= 0:
             raise ValueError("QSA page and state capacities must be positive")
         geometry = qsa.cache_requirements(main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
-                                         max_speculative_tokens=draft_tokens, kv_dtype=torch.float8_e4m3fn)
+                                         max_speculative_tokens=draft_tokens, kv_dtype=kv_dtype)
         def zeros(shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
         def invalid(shape):
@@ -361,6 +362,7 @@ class PreparedAttention:
         # run the same kernels serially.
         self.sparse = None
         if (not cache_only and (use_sharded or not concurrent) and sm103.is_sm103(source.device)
+                and state.main_k_cache.dtype != torch.uint8
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
                 scratch.selected_positions, metadata.main_block_table, metadata.request_ids,

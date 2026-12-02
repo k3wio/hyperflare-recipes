@@ -42,8 +42,18 @@ class QSABenchmarkInputs:
         generator = torch.Generator(device=device).manual_seed(530129)
         for name in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
             value = self.binding[name]
-            value.copy_(torch.randn(value.shape, dtype=torch.bfloat16, device=device,
-                                    generator=generator).to(value.dtype))
+            if value.dtype == torch.uint8:
+                # Packed NVFP4: random E2M1 nibbles in the first head_dim // 2 bytes
+                # and finite unit E4M3FN scales (0x38 = 1.0) in the trailing scale bytes.
+                data_bytes = caps.head_dim // 2
+                value[..., :data_bytes].copy_(
+                    torch.randint(0, 256, (*value.shape[:-1], data_bytes), dtype=torch.uint8,
+                                  device=device, generator=generator)
+                )
+                value[..., data_bytes:].fill_(0x38)
+            else:
+                value.copy_(torch.randn(value.shape, dtype=torch.bfloat16, device=device,
+                                        generator=generator).to(value.dtype))
         for name in ("query", "index_query", "raw_index_key"):
             self.dynamic[name].normal_(generator=generator)
         bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active
