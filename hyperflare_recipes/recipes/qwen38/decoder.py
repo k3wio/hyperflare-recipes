@@ -10,12 +10,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
+import triton
+import triton.language as tl
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.preparation.host_memory import device_memory_info
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy
+from ignition.preparation.triton import warmup_triton
 from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
 
@@ -244,6 +247,41 @@ class DecoderScratch:
 _PIPELINED_PREFILL_MIN_TOKENS = 4096
 
 
+@triton.jit
+def _aux_copy_rows_2560_kernel(SRC, DST, ROWS: tl.constexpr):
+    """Copy ROWS x 2560 BF16 (1280 INT32) rows using a bounded CTA count on the aux stream."""
+    pid = tl.program_id(0)
+    grid = tl.num_programs(0)
+    row = pid
+    while row < ROWS:
+        base = row.to(tl.int64) * 1280
+        for off in tl.static_range(0, 1280, 256):
+            idx = off + tl.arange(0, 256)
+            tl.store(DST + base + idx, tl.load(SRC + base + idx))
+        row += grid
+
+
+@torch.library.custom_op("flare_recipes::qwen38_aux_copy_prefix", mutates_args=("dst",))
+def _aux_copy_prefix(src: torch.Tensor, dst: torch.Tensor, stream_handle: int) -> None:
+    rows = int(src.shape[0])
+    if not src.is_cuda:
+        dst[:rows].copy_(src)
+        return
+    with torch.cuda.stream(torch.cuda.ExternalStream(int(stream_handle))):
+        _aux_copy_rows_2560_kernel[(32,)](
+            src.view(torch.int32),
+            dst.view(torch.int32),
+            ROWS=rows,
+            num_warps=4,
+            num_stages=2,
+        )
+
+
+@_aux_copy_prefix.register_fake
+def _aux_copy_prefix_fake(src: torch.Tensor, dst: torch.Tensor, stream_handle: int) -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class _RowShardLayerOps:
     """Ordered asynchronous DMA collectives for one row-sharded prefill layer."""
@@ -256,6 +294,7 @@ class _RowShardLayerOps:
     ag_ffn_1: object
     rs_mlp_0: object
     rs_mlp_1: object
+    rs_att_1b: object = None
 
     def functional(self, *, session):
         for op in (
@@ -263,6 +302,7 @@ class _RowShardLayerOps:
             self.ag_att_1,
             self.rs_att_0,
             self.rs_att_1,
+            self.rs_att_1b,
             self.ag_ffn_0,
             self.ag_ffn_1,
             self.rs_mlp_0,
@@ -305,10 +345,8 @@ def _attention_plans(attention, *, is_qsa: bool) -> tuple:
     return _non_none(*plans)
 
 
-def _moe_plans(moe) -> tuple:
+def _moe_compute_plans(moe) -> tuple:
     return _non_none(
-        moe.router_projection.plan,
-        moe.routing.plan,
         moe.experts.plan,
         getattr(moe.experts, "scale_plan", None),
         moe.shared.up_projection.plan,
@@ -316,6 +354,14 @@ def _moe_plans(moe) -> tuple:
         moe.shared.activation_plan,
         moe.shared.down_projection.plan,
         getattr(moe.shared.down_projection, "quantizer_plan", None),
+    )
+
+
+def _moe_plans(moe) -> tuple:
+    return _non_none(
+        moe.router_projection.plan,
+        moe.routing.plan,
+        *_moe_compute_plans(moe),
         moe.shared.gate_projection.plan,
     )
 
@@ -455,7 +501,9 @@ class PreparedDecoder:
             and runtime.should_allreduce(scratch.hidden[:half])
         )
         self.half_tokens = half if self.pipelined_prefill else 0
+        self.world_size = 1 if shard is None else shard.world_size
         self.row_shard_dma = False
+        self._split_att_rs_1 = False
         self.shard_tokens = 0
         self._shard_offset_a = 0
         self._shard_offset_b = 0
@@ -515,6 +563,28 @@ class PreparedDecoder:
             ):
                 self.row_shard_dma = True
                 self.shard_tokens = candidate_shard
+                self._split_att_rs_1 = (
+                    candidate_shard >= 1024
+                    and candidate_shard % 2 == 0
+                    and PreparedReduceScatter.fits(
+                        runtime,
+                        scratch.hidden[:half // 2],
+                        scratch.hidden[:candidate_shard // 2],
+                    )
+                )
+                if self._split_att_rs_1 and scratch.hidden.is_cuda:
+                    half_st = candidate_shard // 2
+                    warmup_triton(
+                        _aux_copy_rows_2560_kernel,
+                        (
+                            scratch.hidden[:half_st].view(torch.int32),
+                            scratch.hidden[:candidate_shard].view(torch.int32),
+                        ),
+                        (32,),
+                        ROWS=half_st,
+                        num_warps=4,
+                        num_stages=2,
+                    )
                 s0 = shard.rank * candidate_shard
                 self._shard_offset_a = s0
                 self._shard_offset_b = half + s0
@@ -636,6 +706,9 @@ class PreparedDecoder:
 
                 attn_hc_plans = _hc_plans(attn_hc)
                 attn_plans = _attention_plans(attention, is_qsa=index % 4 == 3)
+                ag_att_0_parallel = (
+                    attn_hc_plans if index == 1 else _moe_compute_plans(self.layers[index - 1][3])
+                )
                 ag_att_0 = PreparedGatherShards(hc_scratch.block_input, layer_scratch.hidden,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_gather.0")
                 ag_att_1 = PreparedGatherShards(hc_scratch.block_input, layer_scratch.hidden,
@@ -643,7 +716,7 @@ class PreparedDecoder:
                 if is_last_cache_only:
                     self.row_shard_ops.append(_RowShardLayerOps(
                         ag_att_0=ConcurrentGatherShards(ag_att_0, workspace=workspaces, session=session,
-                            parallel_plans=attn_hc_plans),
+                            parallel_plans=ag_att_0_parallel),
                         ag_att_1=ConcurrentGatherShards(ag_att_1, workspace=workspaces, session=session,
                             parallel_plans=attn_plans),
                         rs_att_0=None,
@@ -652,17 +725,33 @@ class PreparedDecoder:
                         ag_ffn_1=None,
                         rs_mlp_0=None,
                         rs_mlp_1=None,
+                        rs_att_1b=None,
                     ))
                 else:
                     mlp_hc_plans = _hc_plans(mlp_hc)
-                    moe_plans = _moe_plans(moe)
+                    moe_compute_plans = _moe_compute_plans(moe)
                     shared_gate_plan = getattr(getattr(getattr(moe, "shared", None), "gate_projection", None), "plan", None)
-                    router_plans = _non_none(moe.router_projection.plan, moe.routing.plan, shared_gate_plan)
+                    shard_prep_plans = mlp_hc_plans + _non_none(moe.router_projection.plan, moe.routing.plan, shared_gate_plan)
                     sh_hidden = layer_scratch.hidden[:self.shard_tokens]
                     rs_att_0 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.0")
-                    rs_att_1 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
-                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1")
+                    if self._split_att_rs_1:
+                        half_in = half // 2
+                        half_st = self.shard_tokens // 2
+                        rs_att_1 = PreparedReduceScatter(attention.scratch.output[:half_in], sh_hidden[:half_st],
+                            runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1a")
+                        rs_att_1b = PreparedReduceScatter(attention.scratch.output[:half_in], sh_hidden[:half_st],
+                            runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1b")
+                        cr_att_1 = ConcurrentReduceScatter(rs_att_1, workspace=workspaces, session=session,
+                            parallel_plans=moe_compute_plans)
+                        cr_att_1b = ConcurrentReduceScatter(rs_att_1b, workspace=workspaces, session=session,
+                            parallel_plans=moe_compute_plans)
+                    else:
+                        rs_att_1 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
+                            runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1")
+                        cr_att_1 = ConcurrentReduceScatter(rs_att_1, workspace=workspaces, session=session,
+                            parallel_plans=moe_compute_plans)
+                        cr_att_1b = None
                     ag_ffn_0 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_gather.0")
                     ag_ffn_1 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
@@ -673,21 +762,21 @@ class PreparedDecoder:
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_scatter.1")
                     self.row_shard_ops.append(_RowShardLayerOps(
                         ag_att_0=ConcurrentGatherShards(ag_att_0, workspace=workspaces, session=session,
-                            parallel_plans=attn_hc_plans),
+                            parallel_plans=ag_att_0_parallel),
                         ag_att_1=ConcurrentGatherShards(ag_att_1, workspace=workspaces, session=session,
                             parallel_plans=attn_plans),
                         rs_att_0=ConcurrentReduceScatter(rs_att_0, workspace=workspaces, session=session,
                             parallel_plans=attn_plans),
-                        rs_att_1=ConcurrentReduceScatter(rs_att_1, workspace=workspaces, session=session,
-                            parallel_plans=mlp_hc_plans + router_plans),
+                        rs_att_1=cr_att_1,
                         ag_ffn_0=ConcurrentGatherShards(ag_ffn_0, workspace=workspaces, session=session,
-                            parallel_plans=mlp_hc_plans + router_plans),
+                            parallel_plans=attn_plans),
                         ag_ffn_1=ConcurrentGatherShards(ag_ffn_1, workspace=workspaces, session=session,
-                            parallel_plans=moe_plans),
+                            parallel_plans=mlp_hc_plans),
                         rs_mlp_0=ConcurrentReduceScatter(rs_mlp_0, workspace=workspaces, session=session,
-                            parallel_plans=moe_plans),
+                            parallel_plans=shard_prep_plans),
                         rs_mlp_1=ConcurrentReduceScatter(rs_mlp_1, workspace=workspaces, session=session,
                             parallel_plans=mlp_hc_plans),
+                        rs_att_1b=cr_att_1b,
                     ))
             elif self.pipelined_prefill:
                 if is_last_cache_only:
@@ -860,19 +949,22 @@ class PreparedDecoder:
                 ops = self.row_shard_ops[index]
                 if mlp_hc is not None:
                     attn_cn = attn_hc.plans["combine_norm"]
-                    workspaces.register_parallel(ops.rs_att_1.reduce.plan, attn_cn)
                     workspaces.register_parallel(ops.ag_ffn_0.gather.plan, attn_cn)
+                    workspaces.register_parallel(ops.rs_mlp_0.reduce.plan, attn_cn)
                     if "combine_norm" in mlp_hc.plans:
-                        workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
-                    if index == len(self.layers) - 1 and self.final_mixer is not None and not self._single_row_final_mixer:
-                        for plan in _hc_plans(self.final_mixer):
+                        mlp_cn = mlp_hc.plans["combine_norm"]
+                        workspaces.register_parallel(ops.ag_ffn_1.gather.plan, mlp_cn)
+                        workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, mlp_cn)
+                    if index + 1 < len(self.layers):
+                        next_attn_hc, next_attn, _, _ = self.layers[index + 1]
+                        for plan in _hc_plans(next_attn_hc):
+                            workspaces.register_parallel(ops.ag_ffn_1.gather.plan, plan)
+                        for plan in _attention_plans(next_attn, is_qsa=(index + 1) % 4 == 3):
                             workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, plan)
-                if index >= 2:
-                    prev_ops = self.row_shard_ops[index - 1]
-                    prev_mlp_cn = self.layers[index - 1][2].plans["combine_norm"]
-                    workspaces.register_parallel(ops.ag_att_0.gather.plan, prev_mlp_cn)
-                    for plan in _hc_plans(attn_hc):
-                        workspaces.register_parallel(prev_ops.rs_mlp_1.reduce.plan, plan)
+                    elif self.final_mixer is not None and not self._single_row_final_mixer:
+                        for plan in _hc_plans(self.final_mixer):
+                            workspaces.register_parallel(ops.ag_ffn_1.gather.plan, plan)
+                            workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, plan)
         elif self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
@@ -1253,6 +1345,18 @@ class PreparedDecoder:
         mixed_a_full = first_ops.ag_att_0.finish(p_ag_att_a, mixed_b_sh)
         p_ag_att_b = first_ops.ag_att_1.start(mixed_b_sh, dependencies=(mixed_a_full,), clone=False)
 
+        def _capture_sharded_context(layer_index, shard_a, shard_b, dep):
+            feat_a_sh = shard_a.view(-1, 4, 2560).mean(dim=1)
+            feat_b_sh = shard_b.view(-1, 4, 2560).mean(dim=1)
+            feat_a = self._row_shard_ctx_gather_0(feat_a_sh, dependencies=dep)
+            feat_b = self._row_shard_ctx_gather_1(feat_b_sh, dependencies=(feat_a,))
+            self.context_capture(
+                capture,
+                torch.cat((feat_a, feat_b), dim=0),
+                self.context_layers.index(layer_index) * 2560,
+            )
+            return (feat_b,)
+
         last_layer = len(self.layers) - 1
         final_hidden = None
         if steering is not None:
@@ -1260,53 +1364,167 @@ class PreparedDecoder:
             token_scale_b = torch.index_select(token_scale, 0, self.shard_rows_b)
         else:
             token_scale_a = token_scale_b = None
+        pending_prev = None
         for index in range(1, len(self.layers)):
             attn_hc, attention, mlp_hc, moe = self.layers[index]
             ops = self.row_shard_ops[index]
             is_qsa = index % 4 == 3
-            has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
+            has_row_gather = is_qsa and getattr(attention, "sharded", None) is not None and attention.sharded.mode == "row"
+            has_split_gdn = not is_qsa and hasattr(attention, "project_input_runtime")
             layer_steering = None if steering is None else steering.layers.get(index)
 
-            if mlp_hc is None:
-                attention(mixed_a_full, qsa_a)
-                mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, attention.state.compressed_k_cache)
-                attention(mixed_b_full, qsa_b)
-                return residual, None
+            # Step 1-2: Attention A (split across prev_rs_mlp_1 and ops.ag_att_1 for index >= 2).
+            if pending_prev is None:
+                if mlp_hc is None:
+                    attention(mixed_a_full, qsa_a)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, attention.state.compressed_k_cache)
+                    attention(mixed_b_full, qsa_b)
+                    return residual, None
+                if not is_qsa:
+                    out_a = attention(mixed_a_full, metadata=gdn_a)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
+                elif has_row_gather:
+                    stage_a = attention.pre_gather_runtime(mixed_a_full, qsa_a)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, stage_a.send)
+                    out_a = attention.post_gather_runtime(stage_a, gather_dependencies=(mixed_b_full,))
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(out_a,), clone=False)
+                else:
+                    out_a = attention(mixed_a_full, qsa_a)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
+            else:
+                prev_index, prev_mlp_hc, prev_rs_mlp_1, p_rs_mlp_b, prev_mlp_inj_b = pending_prev
+                pending_prev = None
+                if mlp_hc is None:
+                    attention(mixed_a_full, qsa_a)
+                    mlp_b_sh = prev_rs_mlp_1.finish(p_rs_mlp_b, attention.state.compressed_k_cache)
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, prev_mlp_inj_b)
+                    mixed_b_sh, _ = attn_hc.mix_runtime(res_b, norm_b)
+                    ag_b_dep = (mlp_b_sh,)
+                    if prev_index in self.context_layers:
+                        ag_b_dep = _capture_sharded_context(prev_index, res_a, res_b, ag_b_dep)
+                    p_ag_att_b = ops.ag_att_1.start(mixed_b_sh, dependencies=ag_b_dep, clone=False)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, mixed_b_sh)
+                    attention(mixed_b_full, qsa_b)
+                    return residual, None
+                if has_split_gdn:
+                    proj_a = attention.project_input_runtime(mixed_a_full)
+                    mlp_b_sh = prev_rs_mlp_1.finish(p_rs_mlp_b, proj_a[0])
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, prev_mlp_inj_b)
+                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+                    ag_b_dep = (mlp_b_sh,)
+                    if prev_index in self.context_layers:
+                        ag_b_dep = _capture_sharded_context(prev_index, res_a, res_b, ag_b_dep)
+                    p_ag_att_b = ops.ag_att_1.start(mixed_b_sh, dependencies=ag_b_dep, clone=False)
+                    out_a = attention.finish_sequence_runtime(
+                        *proj_a[:4], qkvz=proj_a[4], ba=proj_a[5], metadata=gdn_a
+                    )
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
+                elif has_row_gather:
+                    stage_a = attention.pre_gather_runtime(mixed_a_full, qsa_a)
+                    mlp_b_sh = prev_rs_mlp_1.finish(p_rs_mlp_b, stage_a.send)
+                    # Zero DMA in flight during QSA row-split AllGather.
+                    gathered_a = attention.gather_row_runtime(stage_a, gather_dependencies=(mlp_b_sh,))
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, prev_mlp_inj_b)
+                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+                    ag_b_dep = (gathered_a,)
+                    if prev_index in self.context_layers:
+                        ag_b_dep = _capture_sharded_context(prev_index, res_a, res_b, ag_b_dep)
+                    p_ag_att_b = ops.ag_att_1.start(mixed_b_sh, dependencies=ag_b_dep, clone=False)
+                    out_a = attention.attend_project_runtime(stage_a, gathered_a)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
+                else:
+                    out_a = attention(mixed_a_full, qsa_a) if is_qsa else attention(mixed_a_full, metadata=gdn_a)
+                    mlp_b_sh = prev_rs_mlp_1.finish(p_rs_mlp_b, out_a)
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, prev_mlp_inj_b)
+                    mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+                    ag_b_dep = (mlp_b_sh,)
+                    if prev_index in self.context_layers:
+                        ag_b_dep = _capture_sharded_context(prev_index, res_a, res_b, ag_b_dep)
+                    p_ag_att_b = ops.ag_att_1.start(mixed_b_sh, dependencies=ag_b_dep, clone=False)
+                    mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, mixed_b_sh)
+                    p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
 
-            if not is_qsa:
-                out_a = attention(mixed_a_full, metadata=gdn_a)
-                mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
-                p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
-                out_b = attention(mixed_b_full, metadata=gdn_b)
-                att_a_sh = ops.rs_att_0.finish(p_rs_att_a, out_b)
-                p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(att_a_sh,), clone=False)
+            # Step 3-4: Attention B Stage 1 overlaps rs_att_0; Half-A shard prep;
+            # Attention B Stage 2 overlaps ag_ffn_0.
+            if has_split_gdn:
+                proj_b = attention.project_input_runtime(mixed_b_full)
+                att_a_sh = ops.rs_att_0.finish(p_rs_att_a, proj_b[0])
+                if layer_steering is not None:
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
+                mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
+                routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
+                gate_a_sh = moe.gate_shard_runtime(mixed_a_sh)
+                ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights, gate_a_sh)
+                p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_a_sh,), clone=False)
+                out_b = attention.finish_sequence_runtime(
+                    *proj_b[:4], qkvz=proj_b[4], ba=proj_b[5], metadata=gdn_b
+                )
             elif has_row_gather:
-                stage_a = attention.pre_gather_runtime(mixed_a_full, qsa_a)
-                mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, stage_a.send)
-                out_a = attention.post_gather_runtime(stage_a, gather_dependencies=(mixed_b_full,))
-                p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(out_a,), clone=False)
                 stage_b = attention.pre_gather_runtime(mixed_b_full, qsa_b)
                 att_a_sh = ops.rs_att_0.finish(p_rs_att_a, stage_b.send)
-                out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(att_a_sh,))
-                p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(out_b,), clone=False)
+                # Zero DMA in flight during QSA row-split AllGather.
+                gathered_b = attention.gather_row_runtime(stage_b, gather_dependencies=(att_a_sh,))
+                if layer_steering is not None:
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
+                mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
+                routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
+                gate_a_sh = moe.gate_shard_runtime(mixed_a_sh)
+                ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights, gate_a_sh)
+                p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(gathered_b,), clone=False)
+                out_b = attention.attend_project_runtime(stage_b, gathered_b)
             else:
-                out_a = attention(mixed_a_full, qsa_a)
-                mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, out_a)
-                p_rs_att_a = ops.rs_att_0.start(out_a, dependencies=(mixed_b_full,), clone=False)
-                out_b = attention(mixed_b_full, qsa_b)
+                out_b = attention(mixed_b_full, qsa_b) if is_qsa else attention(mixed_b_full, metadata=gdn_b)
                 att_a_sh = ops.rs_att_0.finish(p_rs_att_a, out_b)
-                p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(att_a_sh,), clone=False)
+                if layer_steering is not None:
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
+                mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
+                routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
+                gate_a_sh = moe.gate_shard_runtime(mixed_a_sh)
+                ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights, gate_a_sh)
+                p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_a_sh,), clone=False)
 
-            if layer_steering is not None:
-                att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
-            res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
-            mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-            routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
-            gate_a_sh = moe.gate_shard_runtime(mixed_a_sh)
-            ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights, gate_a_sh)
-            att_b_sh = ops.rs_att_1.finish(p_rs_att_b, ffn_pack_a)
+            # Step 5: Overlap rs_att_1 (split into 2 half-sized ReduceScatters when
+            # enabled to prevent SM120 CWD livelock against persistent MoE CTAs) with moe_a.
+            if ops.rs_att_1b is not None:
+                world_size = getattr(self, "world_size", 2)
+                half_in = h // 2
+                half_st = self.shard_tokens // 2
+                out_b_chunks = out_b.view(world_size, 2, half_st, 2560).transpose(0, 1).contiguous()
+                ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, out_b_chunks)
+                att_b_sh = torch.empty((self.shard_tokens, 2560), dtype=out_b.dtype, device=out_b.device)
+                p_rs_att_b0 = ops.rs_att_1.start(
+                    out_b_chunks[0].view(half_in, 2560), dependencies=(ffn_full_a,), clone=False
+                )
+                _aux_copy_prefix(p_rs_att_b0.output, att_b_sh, ops.rs_att_1.stream_handle)
+                p_rs_att_b1 = ops.rs_att_1b.start(
+                    out_b_chunks[1].view(half_in, 2560), dependencies=(ffn_full_a, att_b_sh), clone=False
+                )
+                moe_src_a, ids_a, wts_a, gate_a = unpack_bf16_routes(
+                    ffn_full_a, hidden=2560, top_k=10, has_shared_gate=True
+                )
+                moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a, shared_gate=gate_a)
+                att_b_0 = ops.rs_att_1.finish(p_rs_att_b0, moe_a)
+                att_b_1 = ops.rs_att_1b.finish(p_rs_att_b1, moe_a)
+                p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(att_b_0, att_b_1), clone=False)
+                att_b_sh[half_st:].copy_(att_b_1)
+            else:
+                ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, out_b)
+                p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(ffn_full_a,), clone=False)
+                moe_src_a, ids_a, wts_a, gate_a = unpack_bf16_routes(
+                    ffn_full_a, hidden=2560, top_k=10, has_shared_gate=True
+                )
+                moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a, shared_gate=gate_a)
+                att_b_sh = ops.rs_att_1.finish(p_rs_att_b, moe_a)
+                p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(att_b_sh,), clone=False)
 
-            p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_b_sh,), clone=False)
+            # Step 6: Half-B steering + FFN shard prep overlaps rs_mlp_0.
             if layer_steering is not None:
                 att_b_sh = steer_attention(att_b_sh, layer_steering, token_scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b_sh, attn_inj_b)
@@ -1314,52 +1532,37 @@ class PreparedDecoder:
             routes_b_sh = moe.route_shard_runtime(mixed_b_sh)
             gate_b_sh = moe.gate_shard_runtime(mixed_b_sh)
             ffn_pack_b = pack_bf16_routes(mixed_b_sh, routes_b_sh.ids, routes_b_sh.weights, gate_b_sh)
-            ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, ffn_pack_b)
+            mlp_a_sh = ops.rs_mlp_0.finish(p_rs_mlp_a, ffn_pack_b)
 
-            p_ag_ffn_b = ops.ag_ffn_1.start(ffn_pack_b, dependencies=(ffn_full_a,), clone=False)
-            moe_src_a, ids_a, wts_a, gate_a = unpack_bf16_routes(
-                ffn_full_a, hidden=2560, top_k=10, has_shared_gate=True
-            )
-            moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a, shared_gate=gate_a)
-            ffn_full_b = ops.ag_ffn_1.finish(p_ag_ffn_b, moe_a)
-
-            p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(ffn_full_b,), clone=False)
-            moe_src_b, ids_b, wts_b, gate_b = unpack_bf16_routes(
-                ffn_full_b, hidden=2560, top_k=10, has_shared_gate=True
-            )
-            moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b, shared_gate=gate_b)
-            mlp_a_sh = ops.rs_mlp_0.finish(p_rs_mlp_a, moe_b)
-
-            p_rs_mlp_b = ops.rs_mlp_1.start(moe_b, dependencies=(mlp_a_sh,), clone=False)
+            # Step 7-8: Overlap ag_ffn_1 with Half-A MLP combine + next mix;
+            # overlap next.ag_att_0 with moe_b; then launch rs_mlp_1 into next Attention A Stage 1.
+            p_ag_ffn_b = ops.ag_ffn_1.start(ffn_pack_b, dependencies=(mlp_a_sh,), clone=False)
             if index < last_layer:
                 next_attn_hc = self.layers[index + 1][0]
                 next_ops = self.row_shard_ops[index + 1]
                 res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a_sh, mlp_inj_a)
                 mixed_a_sh, attn_inj_a = next_attn_hc.mix_runtime(res_a, norm_a)
-                mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, mixed_a_sh)
+                ffn_full_b = ops.ag_ffn_1.finish(p_ag_ffn_b, mixed_a_sh)
 
-                p_ag_att_a = next_ops.ag_att_0.start(mixed_a_sh, dependencies=(mlp_b_sh,), clone=False)
-                res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, mlp_inj_b)
-                mixed_b_sh, attn_inj_b = next_attn_hc.mix_runtime(res_b, norm_b)
-                mixed_a_full = next_ops.ag_att_0.finish(p_ag_att_a, mixed_b_sh)
-                next_dep = (mixed_a_full,)
-                if index in self.context_layers:
-                    feat_a_sh = res_a.view(-1, 4, 2560).mean(dim=1)
-                    feat_b_sh = res_b.view(-1, 4, 2560).mean(dim=1)
-                    feat_a = self._row_shard_ctx_gather_0(feat_a_sh, dependencies=next_dep)
-                    feat_b = self._row_shard_ctx_gather_1(feat_b_sh, dependencies=(feat_a,))
-                    self.context_capture(
-                        capture,
-                        torch.cat((feat_a, feat_b), dim=0),
-                        self.context_layers.index(index) * 2560,
-                    )
-                    next_dep = (feat_b,)
-                p_ag_att_b = next_ops.ag_att_1.start(mixed_b_sh, dependencies=next_dep, clone=False)
+                p_ag_att_a = next_ops.ag_att_0.start(mixed_a_sh, dependencies=(ffn_full_b,), clone=False)
+                moe_src_b, ids_b, wts_b, gate_b = unpack_bf16_routes(
+                    ffn_full_b, hidden=2560, top_k=10, has_shared_gate=True
+                )
+                moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b, shared_gate=gate_b)
+                mixed_a_full = next_ops.ag_att_0.finish(p_ag_att_a, moe_b)
+                p_rs_mlp_b = ops.rs_mlp_1.start(moe_b, dependencies=(mixed_a_full,), clone=False)
+                pending_prev = (index, mlp_hc, ops.rs_mlp_1, p_rs_mlp_b, mlp_inj_b)
             else:
                 if self.sample and not getattr(self, "_single_row_final_mixer", False):
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a_sh, mlp_inj_a)
                     hidden_a_sh, _ = self.final_mixer.mix_runtime(res_a, norm_a)
-                    mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, hidden_a_sh)
+                    ffn_full_b = ops.ag_ffn_1.finish(p_ag_ffn_b, hidden_a_sh)
+                    moe_src_b, ids_b, wts_b, gate_b = unpack_bf16_routes(
+                        ffn_full_b, hidden=2560, top_k=10, has_shared_gate=True
+                    )
+                    moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b, shared_gate=gate_b)
+                    p_rs_mlp_b = ops.rs_mlp_1.start(moe_b, dependencies=(moe_b,), clone=False)
+                    mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, moe_b)
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b_sh, mlp_inj_b)
                     hidden_b_sh, _ = self.final_mixer.mix_runtime(res_b, norm_b)
                     hidden_a = self._row_shard_final_hidden_gather_0(
@@ -1370,20 +1573,17 @@ class PreparedDecoder:
                     sync_dep = (final_hidden,)
                 else:
                     res_a = mlp_hc.combine_runtime(res_a, mlp_a_sh, mlp_inj_a)
-                    mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, res_a)
+                    ffn_full_b = ops.ag_ffn_1.finish(p_ag_ffn_b, res_a)
+                    moe_src_b, ids_b, wts_b, gate_b = unpack_bf16_routes(
+                        ffn_full_b, hidden=2560, top_k=10, has_shared_gate=True
+                    )
+                    moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b, shared_gate=gate_b)
+                    p_rs_mlp_b = ops.rs_mlp_1.start(moe_b, dependencies=(moe_b,), clone=False)
+                    mlp_b_sh = ops.rs_mlp_1.finish(p_rs_mlp_b, moe_b)
                     res_b = mlp_hc.combine_runtime(res_b, mlp_b_sh, mlp_inj_b)
                     sync_dep = (mlp_b_sh, res_b)
                 if index in self.context_layers:
-                    feat_a_sh = res_a.view(-1, 4, 2560).mean(dim=1)
-                    feat_b_sh = res_b.view(-1, 4, 2560).mean(dim=1)
-                    feat_a = self._row_shard_ctx_gather_0(feat_a_sh, dependencies=sync_dep)
-                    feat_b = self._row_shard_ctx_gather_1(feat_b_sh, dependencies=(feat_a,))
-                    self.context_capture(
-                        capture,
-                        torch.cat((feat_a, feat_b), dim=0),
-                        self.context_layers.index(index) * 2560,
-                    )
-                    sync_dep = (feat_b,)
+                    sync_dep = _capture_sharded_context(index, res_a, res_b, sync_dep)
                 if getattr(self, "_final_row_reduce", None) is not None:
                     has_tokens = runtime.gdn.query_start_loc[1:2] > 0
                     last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(min=0).long()

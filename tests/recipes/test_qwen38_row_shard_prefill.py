@@ -151,6 +151,8 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
     assert dec_tp2.row_shard_ops[0] is None
     assert len(dec_tp2.row_shard_ops) == 48
     assert all(op is not None for op in dec_tp2.row_shard_ops[1:])
+    assert dec_tp2._split_att_rs_1 is True
+    assert all(op.rs_att_1b is not None for op in dec_tp2.row_shard_ops[1:])
     assert dec_tp2._row_shard_final_hidden_gather_0 is not None
     assert dec_tp2._row_shard_final_res_gather_0 is not None
     assert dec_tp2.shard_rows_a.tolist() == list(range(1024))
@@ -195,6 +197,188 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
     dec_tp1, _ = build(tokens=4096, world_size=1)
     assert dec_tp1.pipelined_prefill is True
     assert dec_tp1.row_shard_dma is False
+
+
+def test_qwen38_row_shard_wavefront_split_rs1_and_qsa_dma_invariants():
+    """Verify split-attention wavefront, split rs_att_1 chunking, and zero-DMA QSA gather invariant on CPU."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from hyperflare_recipes.recipes.qwen38.attention import QSAMetadata
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder, _RowShardLayerOps
+
+    tokens, half, world_size = 16, 8, 2
+    shard_tokens = half // world_size  # 4
+    rank = 1
+    hidden = 2560
+    s0 = rank * shard_tokens  # 4
+
+    in_flight = []
+    qsa_gather_in_flight = []
+    recorded_att_b = {}
+
+    class _TrackedOp:
+        def __init__(self, name, transform):
+            self.name = name
+            self.transform = transform
+            self.stream_handle = 0
+
+        def start(self, src, dependencies=(), clone=True):
+            # Only rs_att_1b may be enqueued behind rs_att_1 on the same aux stream.
+            if self.name == "rs_att_1b":
+                assert in_flight == ["rs_att_1"], f"unexpected in-flight before rs_att_1b: {in_flight}"
+            else:
+                assert not in_flight, f"DMA overlap violation starting {self.name} while {in_flight} in flight"
+            in_flight.append(self.name)
+            return SimpleNamespace(output=self.transform(src))
+
+        def finish(self, pending, dep):
+            assert in_flight and in_flight[0] == self.name, f"out-of-order finish {self.name} vs {in_flight}"
+            in_flight.pop(0)
+            return pending.output
+
+    class _FakeHC:
+        def __init__(self, layer_idx, is_attn):
+            self.layer_idx = layer_idx
+            self.is_attn = is_attn
+            self.call = 0
+
+        def mix_runtime(self, residual, normalized=None):
+            return (
+                torch.zeros((residual.shape[0], hidden), dtype=torch.bfloat16),
+                torch.zeros((residual.shape[0], 4), dtype=torch.bfloat16),
+            )
+
+        def combine_norm_runtime(self, residual, block, injection):
+            if self.is_attn and self.call == 1:
+                recorded_att_b[self.layer_idx] = block.clone()
+            self.call += 1
+            return residual, torch.zeros_like(residual)
+
+        def combine_runtime(self, residual, block, injection):
+            return residual
+
+    class _FakeSplitGDN:
+        def __init__(self, out_a, out_b):
+            self.outs = [out_a, out_b]
+            self.idx = 0
+
+        def __call__(self, mixed, metadata=None, **kw):
+            out = self.outs[self.idx]
+            self.idx += 1
+            return out
+
+        def project_input_runtime(self, source, *, input_encoded_bases=None):
+            i = self.idx
+            self.idx += 1
+            return (source, i, None, None, None, None)
+
+        def finish_sequence_runtime(self, projected, z, a, b, **kw):
+            return self.outs[z]
+
+    class _FakeSplitQSA:
+        def __init__(self, out_a, out_b):
+            self.outs = [out_a, out_b]
+            self.idx = 0
+            self.sharded = SimpleNamespace(mode="row")
+
+        def pre_gather_runtime(self, source, metadata, **kw):
+            i = self.idx
+            self.idx += 1
+            return SimpleNamespace(idx=i, send=torch.zeros((source.shape[0] // 2, 1024), dtype=torch.bfloat16))
+
+        def gather_row_runtime(self, stage, *, gather_dependencies=()):
+            qsa_gather_in_flight.append(list(in_flight))
+            return stage.send
+
+        def attend_project_runtime(self, stage, gathered):
+            return self.outs[stage.idx]
+
+    class _FakeMoe:
+        def __call__(self, mixed):
+            return torch.zeros_like(mixed)
+
+        def route_shard_runtime(self, mixed_sh):
+            return SimpleNamespace(
+                ids=torch.zeros((mixed_sh.shape[0], 10), dtype=torch.int32),
+                weights=torch.zeros((mixed_sh.shape[0], 10), dtype=torch.float32),
+            )
+
+        def gate_shard_runtime(self, mixed_sh):
+            return torch.full((mixed_sh.shape[0], 1), 0.5, dtype=torch.bfloat16)
+
+        def run_gathered_runtime(self, src, ids, wts, *, shared_gate=None):
+            assert shared_gate is not None and shared_gate.shape == (src.shape[0], 1)
+            return torch.zeros((src.shape[0], hidden), dtype=torch.bfloat16)
+
+    class _FakePLE:
+        def __call__(self, residual, ple_meta, partitions=None):
+            return torch.zeros_like(residual)
+
+    # Distinct per-row values in out_b across layers 1..3 to verify rank-1 split ReduceScatter reconstruction.
+    def _make_distinct(base_val):
+        vals = torch.arange(half, dtype=torch.float32).unsqueeze(1) + base_val
+        return vals.expand(half, hidden).contiguous().bfloat16()
+
+    out_b_by_layer = {i: _make_distinct(i * 100.0) for i in range(4)}
+
+    # Rank-1 slice of ReduceScatter: second half of rows (rank=1 of world_size=2).
+    rs_rank1 = lambda x: x[x.shape[0] // 2 :].clone()
+    ag_dup = lambda x: torch.cat((x, x), dim=0)
+
+    def _make_ops():
+        return _RowShardLayerOps(
+            ag_att_0=_TrackedOp("ag_att_0", ag_dup),
+            ag_att_1=_TrackedOp("ag_att_1", ag_dup),
+            rs_att_0=_TrackedOp("rs_att_0", rs_rank1),
+            rs_att_1=_TrackedOp("rs_att_1", rs_rank1),
+            rs_att_1b=_TrackedOp("rs_att_1b", rs_rank1),
+            ag_ffn_0=_TrackedOp("ag_ffn_0", ag_dup),
+            ag_ffn_1=_TrackedOp("ag_ffn_1", ag_dup),
+            rs_mlp_0=_TrackedOp("rs_mlp_0", rs_rank1),
+            rs_mlp_1=_TrackedOp("rs_mlp_1", rs_rank1),
+        )
+
+    dec = object.__new__(PreparedDecoder)
+    dec.weights = SimpleNamespace(steering=None)
+    dec.steering = None
+    dec.ple = _FakePLE()
+    dec.half_tokens = half
+    dec.world_size = world_size
+    dec.shard_tokens = shard_tokens
+    dec.shard_rows_a = torch.arange(s0, s0 + shard_tokens, dtype=torch.int64)
+    dec.shard_rows_b = torch.arange(half + s0, half + s0 + shard_tokens, dtype=torch.int64)
+    dec.context_layers = ()
+    dec.sample = False
+    dec.layers = [
+        (_FakeHC(0, True), _FakeSplitGDN(_make_distinct(0.0), out_b_by_layer[0]), _FakeHC(0, False), _FakeMoe()),
+        (_FakeHC(1, True), _FakeSplitGDN(_make_distinct(10.0), out_b_by_layer[1]), _FakeHC(1, False), _FakeMoe()),
+        (_FakeHC(2, True), _FakeSplitGDN(_make_distinct(20.0), out_b_by_layer[2]), _FakeHC(2, False), _FakeMoe()),
+        (_FakeHC(3, True), _FakeSplitQSA(_make_distinct(30.0), out_b_by_layer[3]), _FakeHC(3, False), _FakeMoe()),
+    ]
+    dec.pipelined_reductions = [
+        (_TrackedOp("l0_att0", lambda x: x), _TrackedOp("l0_att1", lambda x: x),
+         _TrackedOp("l0_mlp0", lambda x: x), _TrackedOp("l0_mlp1", lambda x: x)),
+    ]
+    dec.row_shard_ops = [None, _make_ops(), _make_ops(), _make_ops()]
+    dec._row_shard_final_res_gather_0 = lambda x, dependencies=(): ag_dup(x)
+    dec._row_shard_final_res_gather_1 = lambda x, dependencies=(): ag_dup(x)
+
+    gdn_meta = DeltaMetadata.allocate(1, torch.device("cpu"))
+    gdn_meta.num_seqs.fill_(1)
+    gdn_meta.num_tokens.fill_(tokens)
+    qsa_meta = QSAMetadata.allocate(tokens=tokens, batch=1, context=64, device=torch.device("cpu"))
+    qsa_meta.sequence_lengths.fill_(tokens)
+    rt = SimpleNamespace(gdn=gdn_meta, qsa=qsa_meta, ple=SimpleNamespace())
+
+    dec._run_row_shard_dma(rt, torch.zeros((tokens, 10240), dtype=torch.bfloat16), None)
+
+    assert not in_flight, f"dangling DMA ops left in flight: {in_flight}"
+    assert qsa_gather_in_flight == [[], []], f"DMA was in flight during QSA gather: {qsa_gather_in_flight}"
+    for layer_idx in (1, 2, 3):
+        expected_rank1_b = out_b_by_layer[layer_idx][s0 : s0 + shard_tokens]
+        assert torch.equal(recorded_att_b[layer_idx], expected_rank1_b), (
+            f"Layer {layer_idx} split rs_att_1 reconstructed wrong rows for rank 1"
+        )
 
 
 def _tp2_row_shard_parity_worker(rank: int, world: int, port: int, tokens: int, cache_dir: str, error_queue):
