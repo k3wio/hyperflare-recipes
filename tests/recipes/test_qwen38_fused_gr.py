@@ -107,7 +107,8 @@ def test_prepared_hyperconnection_gate_emit_mxfp8_lifecycle(monkeypatch):
 
 
 def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
-    """SM120 Triton HC gate activates only for BF16 non-MXFP8 M=1 (with projected_down) and M>=64."""
+    """SM120 Triton HC gate activates only for BF16 non-MXFP8 M=1 (with projected_down) and M>=1024; b12x fuses ScaledSilu."""
+    from b12x.preparation import FrozenMapping
     from hyperflare_recipes.components import hyperconnection_gate as gate_mod
 
     declared = []
@@ -116,10 +117,11 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
     monkeypatch.setattr(gate_mod, "warmup_triton", lambda fn, args, grid, **kw: warmed.append((fn, grid, kw)))
 
     class _FakeCudaTensor:
-        def __init__(self, shape, dtype=torch.bfloat16, dev_type="cuda"):
+        def __init__(self, shape, dtype=torch.bfloat16, dev_type="cuda", row_stride=None):
             self.shape = shape
             self.dtype = dtype
             self.device = SimpleNamespace(type=dev_type)
+            self._row_stride = shape[1] if row_stride is None else row_stride
 
         def __getitem__(self, item):
             return self
@@ -128,10 +130,10 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
             return self
 
         def is_contiguous(self):
-            return True
+            return self._row_stride == self.shape[1]
 
         def stride(self, dim):
-            return 1 if dim == 1 else self.shape[1]
+            return 1 if dim == 1 else self._row_stride
 
     rank, hidden, streams = 320, 2560, 4
     weight = _FakeCudaTensor((streams * hidden, rank))
@@ -144,7 +146,7 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
         norm = _FakeCudaTensor((rows, streams * hidden))
         out = _FakeCudaTensor((rows, hidden))
         ws = _FakeCudaTensor((rows, streams * hidden))
-        if emit_mxfp8:
+        if emit_mxfp8 or capability != (12, 0):
             src = torch.zeros((rows, rank), dtype=torch.bfloat16)
             norm = torch.zeros((rows, streams * hidden), dtype=torch.bfloat16)
             out = torch.zeros((rows, hidden), dtype=torch.bfloat16)
@@ -165,31 +167,43 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
     assert len(warmed) == 1 and warmed[0][1] == (hidden // 4,)
     assert len(declared) == 0
 
-    # 2. SM120 M=1024 -> triton_bptr_4acc, fuses_scaled_silu=False, no b12x plan
+    # 2. SM120 M=64 stays on b12x (faster than triton_bptr_4acc inside CUDA graphs)
+    #    and fuses ScaledSilu when 16-aligned projected_down (e.g. stride 336) is supplied
+    g_64 = _make(64, projected_down=_FakeCudaTensor((64, rank), row_stride=336))
+    assert g_64.implementation == "b12x"
+    assert g_64.fuses_scaled_silu is True
+    assert g_64.plan is not None
+    assert g_64.plan.invocation == FrozenMapping({"fuse_scaled_silu": True})
+    assert len(declared) == 1 and len(warmed) == 0
+
+    # 3. SM120 M=1024 and M=4096 -> triton_bptr_4acc with EVICT_NORM=(rows >= 4096)
     g_1024 = _make(1024)
     assert g_1024.implementation == "triton_bptr_4acc"
     assert g_1024.fuses_scaled_silu is False
     assert g_1024.plan is None
     assert len(warmed) == 1 and warmed[0][2]["EVICT_NORM"] is False
 
-    # 3. SM120 M=4096 -> triton_bptr_4acc with EVICT_NORM=True
     g_4096 = _make(4096)
     assert g_4096.implementation == "triton_bptr_4acc"
     assert warmed[0][2]["EVICT_NORM"] is True
 
-    # 4. emit_mxfp8=True stays on b12x (Phase 1 pre-quant path preserved)
-    g_mx = _make(64, emit_mxfp8=True)
+    # 4. emit_mxfp8=True stays on b12x and fuses ScaledSilu when projected_down is supplied
+    proj_64 = torch.zeros((64, 336), dtype=torch.bfloat16)[:, :rank]
+    g_mx = _make(64, emit_mxfp8=True, projected_down=proj_64)
     assert g_mx.implementation == "b12x"
-    assert g_mx.fuses_scaled_silu is False
+    assert g_mx.fuses_scaled_silu is True
     assert g_mx.plan is not None
+    assert g_mx.plan.invocation == FrozenMapping(
+        {"emit_mxfp8": True, "fuse_scaled_silu": True}
+    )
     assert len(declared) == 1 and len(warmed) == 0
 
     # 5. Non-SM120 (e.g. SM103) stays on b12x
-    src_cpu = torch.zeros((1024, rank), dtype=torch.bfloat16)
+    src_cpu = torch.zeros((2048, rank), dtype=torch.bfloat16)
     w_cpu = torch.zeros((streams * hidden, rank), dtype=torch.bfloat16)
-    norm_cpu = torch.zeros((1024, streams * hidden), dtype=torch.bfloat16)
-    out_cpu = torch.zeros((1024, hidden), dtype=torch.bfloat16)
-    ws_cpu = torch.zeros((1024, streams * hidden), dtype=torch.bfloat16)
+    norm_cpu = torch.zeros((2048, streams * hidden), dtype=torch.bfloat16)
+    out_cpu = torch.zeros((2048, hidden), dtype=torch.bfloat16)
+    ws_cpu = torch.zeros((2048, streams * hidden), dtype=torch.bfloat16)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
     declared.clear()
     warmed.clear()
@@ -198,6 +212,41 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
     )
     assert g_sm103.implementation == "b12x"
     assert g_sm103.plan is not None and len(warmed) == 0
+
+
+def test_prepared_hyperconnection_mix_runtime_mxfp8_skips_scaled_silu_when_fused():
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
+
+    rows, lowrank, hidden = 8, 320, 2560
+    projected = torch.randn((rows, 336), dtype=torch.bfloat16)
+    normalized = torch.randn((rows, 4 * hidden), dtype=torch.bfloat16)
+    residual = torch.zeros_like(normalized)
+    out_dummy = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    av_dummy = torch.zeros((rows, hidden), dtype=torch.float8_e4m3fn)
+    as_dummy = torch.full((rows, hidden // 32), 127, dtype=torch.uint8)
+
+    seen = []
+
+    class _FakeGate:
+        fuses_scaled_silu = True
+
+        def call_mxfp8(self, source, norm):
+            seen.append((source.shape, source.stride(), norm is normalized))
+            return out_dummy, av_dummy, as_dummy
+
+    hc_inst = object.__new__(PreparedHyperconnection)
+    hc_inst.emit_mxfp8 = True
+    hc_inst.tokens = rows
+    hc_inst.lowrank = lowrank
+    hc_inst.has_injection = True
+    hc_inst.down = lambda _norm: projected
+    hc_inst.gate = _FakeGate()
+    hc_inst.plans = {}  # scaled_silu must not be looked up when fused
+
+    mixed, injection, av, asc = hc_inst.mix_runtime_mxfp8(residual, normalized=normalized)
+    assert mixed is out_dummy and av is av_dummy and asc is as_dummy
+    assert injection.shape == (rows, 4)
+    assert seen == [((rows, lowrank), (336, 1), True)]
 
 
 def test_qwen_moe_split_output_matches_combined_and_guards_reduces_into_shared():

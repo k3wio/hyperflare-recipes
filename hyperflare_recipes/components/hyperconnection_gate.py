@@ -254,7 +254,7 @@ class PreparedHyperconnectionGate:
                 num_stages=2,
             )
             return
-        if triton_eligible and rows >= 64 and hidden % 32 == 0 and rank % 32 == 0:
+        if triton_eligible and rows >= 1024 and hidden % 32 == 0 and rank % 32 == 0:
             self._triton_mode = "bptr_4acc"
             self.implementation = "triton_bptr_4acc"
             self.plan = None
@@ -275,7 +275,21 @@ class PreparedHyperconnectionGate:
             )
             return
 
-        invocation = FrozenMapping({"emit_mxfp8": True}) if self.emit_mxfp8 else FrozenMapping()
+        fuse_scaled_silu = (
+            projected_down is not None
+            and projected_down.shape == source.shape
+            and projected_down.dtype == torch.bfloat16
+            and projected_down.stride(1) == 1
+            and (rows <= 1 or (projected_down.stride(0) >= rank and projected_down.stride(0) % 16 == 0))
+        )
+        self.fuses_scaled_silu = fuse_scaled_silu
+        gate_source = projected_down if fuse_scaled_silu else source
+        invocation_items = {}
+        if self.emit_mxfp8:
+            invocation_items["emit_mxfp8"] = True
+        if fuse_scaled_silu:
+            invocation_items["fuse_scaled_silu"] = True
+        invocation = FrozenMapping(invocation_items)
         self.plan = hyperconnection_gate.plan(
             hyperconnection_gate.Query(
                 max_rows=rows, rank=rank, hidden_size=hidden, streams=streams
@@ -293,20 +307,21 @@ class PreparedHyperconnectionGate:
 
         def benchmark(state):
             inputs = benchmark_resource(session,
-                ("hyperconnection_gate", str(source.device), rows, rank, hidden, streams, self.emit_mxfp8),
-                lambda: HyperconnectionGateInputs(source, normalized, output, workspace, emit_mxfp8=self.emit_mxfp8))
+                ("hyperconnection_gate", str(source.device), rows, rank, hidden, streams,
+                 self.emit_mxfp8, self.fuses_scaled_silu),
+                lambda: HyperconnectionGateInputs(gate_source, normalized, output, workspace, emit_mxfp8=self.emit_mxfp8))
             return inputs.call(state, weight)
 
         if self.emit_mxfp8:
             a_values, a_scales = self.a_values, self.a_scales
             prepare_call = lambda state: PreparedCall(
                 run=lambda: state.run_mxfp8(
-                    source, weight, normalized, output, a_values, a_scales, workspace
+                    gate_source, weight, normalized, output, a_values, a_scales, workspace
                 )
             )
         else:
             prepare_call = lambda state: PreparedCall(
-                run=lambda: state.run(source, weight, normalized, output, workspace)
+                run=lambda: state.run(gate_source, weight, normalized, output, workspace)
             )
 
         declare(session, (self.plan.request(

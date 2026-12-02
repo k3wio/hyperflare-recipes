@@ -273,6 +273,9 @@ class PreparedHyperconnection:
                 self.plans["grouped_rmsnorm"].handle, False)
         projected = self.down(normalized)
         injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
+        if getattr(self.gate, "fuses_scaled_silu", False):
+            mixed, a_values, a_scales = self.gate.call_mxfp8(projected[:, :self.lowrank], normalized)
+            return mixed, injection, a_values, a_scales
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
         torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
                                                   self.plans["scaled_silu"].handle)
