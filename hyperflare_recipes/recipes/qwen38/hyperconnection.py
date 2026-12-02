@@ -15,9 +15,20 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.mhc_overlap import pack_mxfp8_scale_mma
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
+
+
+def make_mxfp8_encoded_bases(
+    a_values: torch.Tensor, a_scales: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build ``(values, scale_rows, scale_mma)`` bases from gate MXFP8 outputs."""
+    rows, hidden = a_values.shape
+    scale_rows = a_scales.view(1, rows, hidden // 32)
+    scale_mma = pack_mxfp8_scale_mma(a_scales, hidden)
+    return (a_values, scale_rows, scale_mma)
 
 
 def hyperconnection_extents(shard, sharded: bool):
@@ -137,6 +148,7 @@ class PreparedHyperconnection:
         name: str,
         runtime=None,
         coordinator=None,
+        emit_mxfp8: bool = False,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
@@ -191,6 +203,7 @@ class PreparedHyperconnection:
         down_output = scratch.projected_down if self.injection is None else scratch.down_and_injection
         self.down = UnquantizedProjection(scratch.normalized, packed_down_projection(module),
             down_output, session=session, name=f"{name}.down")
+        self.emit_mxfp8 = bool(emit_mxfp8 and not sharded)
         if sharded:
             self.gate = PreparedShardedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace, scratch.gate_logits,
@@ -198,7 +211,7 @@ class PreparedHyperconnection:
         else:
             self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
-                session=session, name=f"{name}.gate")
+                session=session, name=f"{name}.gate", emit_mxfp8=self.emit_mxfp8)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -244,6 +257,23 @@ class PreparedHyperconnection:
         torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
                                                   self.plans["scaled_silu"].handle)
         return self.gate(bottleneck, normalized), injection
+
+    def mix_runtime_mxfp8(self, residual, normalized=None):
+        if not self.emit_mxfp8:
+            mixed, injection = self.mix_runtime(residual, normalized)
+            return mixed, injection, None, None
+        if normalized is None:
+            normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=residual.device)
+            torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+                residual, self.norm_gain, normalized, float(self.eps),
+                self.plans["grouped_rmsnorm"].handle, False)
+        projected = self.down(normalized)
+        injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
+        bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
+        torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
+                                                  self.plans["scaled_silu"].handle)
+        mixed, a_values, a_scales = self.gate.call_mxfp8(bottleneck, normalized)
+        return mixed, injection, a_values, a_scales
 
     def combine_runtime(self, residual, block_output, injection):
         combined = torch.empty_like(residual)
