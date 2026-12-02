@@ -337,7 +337,7 @@ def _ple_norm_gains(module: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor
 
 
 _PLE_TRITON_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
-_INV_SQRT_2560 = 1.0 / math.sqrt(2560.0)
+_INV_SQRT_2560 = tl.constexpr(1.0 / math.sqrt(2560.0))
 
 
 @triton.autotune(configs=[_PLE_TRITON_CONFIG], key=[])

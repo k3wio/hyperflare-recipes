@@ -250,7 +250,8 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         assert not output[count:].any()
 
 
-def test_slice_mxfp8_weight_rows_zero_copy_tp2_qkvzba_split():
+@pytest.mark.parametrize("values_ndim", (2, 3))
+def test_slice_mxfp8_weight_rows_zero_copy_tp2_qkvzba_split(values_ndim):
     from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from hyperflare_recipes.components.weights import slice_mxfp8_weight_rows
@@ -259,7 +260,8 @@ def test_slice_mxfp8_weight_rows_zero_copy_tp2_qkvzba_split():
     out_features, in_features = 8240, 2560
     row_tiles = (out_features + 127) // 128  # 65
     k_tiles = in_features // 128  # 20
-    values = torch.arange(out_features * in_features, dtype=torch.uint8).view(out_features, in_features, 1).view(torch.float8_e4m3fn)
+    val_shape = (out_features, in_features) if values_ndim == 2 else (out_features, in_features, 1)
+    values = torch.arange(out_features * in_features, dtype=torch.uint8).view(*val_shape).view(torch.float8_e4m3fn)
     scale_rows = torch.arange(out_features * (in_features // 32), dtype=torch.uint8).view(1, out_features, in_features // 32).view(torch.float8_e8m0fnu)
     scale_phys = torch.arange(row_tiles * k_tiles * 512, dtype=torch.uint8).view(1, row_tiles, k_tiles, 32, 4, 4)
     scale_mma = scale_phys.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)

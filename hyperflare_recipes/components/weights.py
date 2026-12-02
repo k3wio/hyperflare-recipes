@@ -608,9 +608,14 @@ def slice_mxfp8_weight_rows(weight, start: int, end: int):
         )
     rows = end - start
     src = weight.weight
-    if src.values.ndim != 3 or src.values.shape[2] != 1:
-        raise ValueError(f"expected single-group MXFP8 values [M, K, 1], got {tuple(src.values.shape)}")
-    values = src.values[start:end]
+    if src.values.ndim == 2:
+        values = src.values[start:end]
+    elif src.values.ndim == 3 and src.values.shape[2] == 1:
+        values = src.values[start:end]
+    else:
+        raise ValueError(
+            f"expected single-group MXFP8 values [M, K] or [M, K, 1], got {tuple(src.values.shape)}"
+        )
     if src.scale_rows is None:
         scale_rows = None
     else:

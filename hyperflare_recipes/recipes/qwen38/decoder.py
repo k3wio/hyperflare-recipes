@@ -519,8 +519,6 @@ class PreparedDecoder:
         self.row_shard_dma = False
         self._split_att_rs_1 = False
         self.shard_tokens = 0
-        self._shard_offset_a = 0
-        self._shard_offset_b = 0
         self.shard_rows_a = self.shard_rows_b = None
         self.row_shard_ops = []
         self._row_shard_ctx_gather_0 = self._row_shard_ctx_gather_1 = None
@@ -544,6 +542,7 @@ class PreparedDecoder:
         )
         self._single_row_residual = (
             self._single_row_final_mixer
+            and not verification
             and residual_output is None
             and layer_outputs is None
         )
@@ -608,8 +607,6 @@ class PreparedDecoder:
                         candidate_shard, half, hidden=2560, top_k=10, device=dev
                     )
                 s0 = shard.rank * candidate_shard
-                self._shard_offset_a = s0
-                self._shard_offset_b = half + s0
                 self.shard_rows_a = persistent_copy(
                     torch.arange(s0, s0 + candidate_shard, dtype=torch.int64, device=dev)
                 )
@@ -1656,10 +1653,12 @@ class PreparedDecoder:
                 if getattr(self, "_final_row_reduce", None) is not None:
                     has_tokens = runtime.gdn.query_start_loc[1:2] > 0
                     last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(min=0).long()
-                    in_a = has_tokens & (last_idx >= self._shard_offset_a) & (last_idx < self._shard_offset_a + self.shard_tokens)
-                    in_b = has_tokens & (last_idx >= self._shard_offset_b) & (last_idx < self._shard_offset_b + self.shard_tokens)
-                    idx_a = (last_idx - self._shard_offset_a).clamp(0, self.shard_tokens - 1)
-                    idx_b = (last_idx - self._shard_offset_b).clamp(0, self.shard_tokens - 1)
+                    off_a = self.shard_rows_a[0]
+                    off_b = self.shard_rows_b[0]
+                    in_a = has_tokens & (last_idx >= off_a) & (last_idx < off_a + self.shard_tokens)
+                    in_b = has_tokens & (last_idx >= off_b) & (last_idx < off_b + self.shard_tokens)
+                    idx_a = (last_idx - off_a).clamp(0, self.shard_tokens - 1)
+                    idx_b = (last_idx - off_b).clamp(0, self.shard_tokens - 1)
                     local_row = torch.where(
                         in_a[:, None],
                         res_a.index_select(0, idx_a),
