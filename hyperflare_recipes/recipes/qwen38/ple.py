@@ -397,24 +397,41 @@ def _ple_gate_norm_5x512(
     )
     inv_q = tl.rsqrt(q_sq * (1.0 / 2560.0) + EPS_QUERY)
 
-    kn0 = (k0 * inv_k * tl.load(KeyGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
-    kn1 = (k1 * inv_k * tl.load(KeyGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
-    kn2 = (k2 * inv_k * tl.load(KeyGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
-    kn3 = (k3 * inv_k * tl.load(KeyGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
-    kn4 = (k4 * inv_k * tl.load(KeyGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
-
-    qn0 = (q0 * inv_q * tl.load(QueryGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
-    qn1 = (q1 * inv_q * tl.load(QueryGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
-    qn2 = (q2 * inv_q * tl.load(QueryGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
-    qn3 = (q3 * inv_q * tl.load(QueryGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
-    qn4 = (q4 * inv_q * tl.load(QueryGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
-
-    dot = (
-        tl.sum((kn0 * qn0).to(tl.bfloat16).to(tl.float32), axis=0)
-        + tl.sum((kn1 * qn1).to(tl.bfloat16).to(tl.float32), axis=0)
-        + tl.sum((kn2 * qn2).to(tl.bfloat16).to(tl.float32), axis=0)
-        + tl.sum((kn3 * qn3).to(tl.bfloat16).to(tl.float32), axis=0)
-        + tl.sum((kn4 * qn4).to(tl.bfloat16).to(tl.float32), axis=0)
+    # Accumulate dot chunk-by-chunk to shrink live ranges and avoid register spilling.
+    dot = tl.sum(
+        (
+            (k0 * inv_k * tl.load(KeyGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+            * (q0 * inv_q * tl.load(QueryGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+        ).to(tl.bfloat16).to(tl.float32),
+        axis=0,
+    )
+    dot += tl.sum(
+        (
+            (k1 * inv_k * tl.load(KeyGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+            * (q1 * inv_q * tl.load(QueryGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+        ).to(tl.bfloat16).to(tl.float32),
+        axis=0,
+    )
+    dot += tl.sum(
+        (
+            (k2 * inv_k * tl.load(KeyGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+            * (q2 * inv_q * tl.load(QueryGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+        ).to(tl.bfloat16).to(tl.float32),
+        axis=0,
+    )
+    dot += tl.sum(
+        (
+            (k3 * inv_k * tl.load(KeyGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+            * (q3 * inv_q * tl.load(QueryGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+        ).to(tl.bfloat16).to(tl.float32),
+        axis=0,
+    )
+    dot += tl.sum(
+        (
+            (k4 * inv_k * tl.load(KeyGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+            * (q4 * inv_q * tl.load(QueryGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+        ).to(tl.bfloat16).to(tl.float32),
+        axis=0,
     )
     gate_f = (dot.to(tl.bfloat16).to(tl.float32) * _INV_SQRT_2560).to(tl.bfloat16).to(tl.float32)
     is_nan = gate_f != gate_f
