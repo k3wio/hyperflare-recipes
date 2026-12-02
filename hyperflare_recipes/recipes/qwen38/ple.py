@@ -11,6 +11,8 @@ import math
 from dataclasses import dataclass, fields
 
 import torch
+import triton
+import triton.language as tl
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import ple_embedding, short_conv
 from b12x.sequence.short_conv import short_conv_out
@@ -18,6 +20,8 @@ from safetensors import safe_open
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.triton import warmup_triton
 from ignition.progress import phase
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
 from ignition.preparation.scratch import planned_scratch, prime_owners
@@ -320,6 +324,193 @@ def _validate_geometry(module: torch.nn.Module) -> None:
             raise ValueError("PLE requires exact FP32 zero-centered group norm weights")
 
 
+def _ple_norm_gains(module: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Share persistent FP32 (1 + weight) gain tensors once per immutable PLE module."""
+    gains = getattr(module, "_flare_ple_norm_gains", None)
+    if gains is None:
+        gains = tuple(
+            persistent_copy((1.0 + getattr(module, name).weight.detach().float()).contiguous())
+            for name in ("norm_key", "norm_query", "norm_conv")
+        )
+        module._flare_ple_norm_gains = gains
+    return gains
+
+
+_PLE_TRITON_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
+_INV_SQRT_2560 = 1.0 / math.sqrt(2560.0)
+
+
+@triton.autotune(configs=[_PLE_TRITON_CONFIG], key=[])
+@triton.jit
+def _ple_gate_norm_5x512(
+    Key, Query, Value, KeyGain, QueryGain, ConvGain,
+    QueryStartLoc, ConvSlots, NumSeqs, NumTokens,
+    Normalized, SigGate,
+    EPS_KEY: tl.constexpr, EPS_QUERY: tl.constexpr, EPS_CONV: tl.constexpr,
+    MAX_SEQS: tl.constexpr, SEQ_BLOCK: tl.constexpr,
+):
+    """Fused PLE key/query RMSNorm, shaped sigmoid gate, value gating, and conv RMSNorm."""
+    token = tl.program_id(0).to(tl.int64)
+    stream = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, 512)
+    stream_base = stream * 2560
+    row_base = token * 10240 + stream_base
+
+    num_tokens = tl.load(NumTokens)
+    num_seqs = tl.load(NumSeqs)
+    live = False
+    if token < num_tokens:
+        seq_offs = tl.arange(0, SEQ_BLOCK)
+        seq_mask = seq_offs < MAX_SEQS
+        starts = tl.load(QueryStartLoc + seq_offs, mask=seq_mask, other=0)
+        ends = tl.load(QueryStartLoc + seq_offs + 1, mask=seq_mask, other=0)
+        slots = tl.load(ConvSlots + seq_offs, mask=seq_mask, other=-1)
+        hit = seq_mask & (seq_offs < num_seqs) & (token >= starts) & (token < ends) & (slots >= 0)
+        live = tl.sum(hit.to(tl.int32), axis=0) > 0
+
+    if not live:
+        zeros = tl.zeros((512,), dtype=tl.bfloat16)
+        for chunk in tl.static_range(5):
+            tl.store(Normalized + row_base + chunk * 512 + offs, zeros)
+        tl.store(SigGate + token * 4 + stream, -1.0)
+        return
+
+    k0 = tl.load(Key + row_base + 0 * 512 + offs).to(tl.float32)
+    k1 = tl.load(Key + row_base + 1 * 512 + offs).to(tl.float32)
+    k2 = tl.load(Key + row_base + 2 * 512 + offs).to(tl.float32)
+    k3 = tl.load(Key + row_base + 3 * 512 + offs).to(tl.float32)
+    k4 = tl.load(Key + row_base + 4 * 512 + offs).to(tl.float32)
+    k_sq = (
+        tl.sum(k0 * k0, axis=0) + tl.sum(k1 * k1, axis=0) + tl.sum(k2 * k2, axis=0)
+        + tl.sum(k3 * k3, axis=0) + tl.sum(k4 * k4, axis=0)
+    )
+    inv_k = tl.rsqrt(k_sq * (1.0 / 2560.0) + EPS_KEY)
+
+    q0 = tl.load(Query + row_base + 0 * 512 + offs).to(tl.float32)
+    q1 = tl.load(Query + row_base + 1 * 512 + offs).to(tl.float32)
+    q2 = tl.load(Query + row_base + 2 * 512 + offs).to(tl.float32)
+    q3 = tl.load(Query + row_base + 3 * 512 + offs).to(tl.float32)
+    q4 = tl.load(Query + row_base + 4 * 512 + offs).to(tl.float32)
+    q_sq = (
+        tl.sum(q0 * q0, axis=0) + tl.sum(q1 * q1, axis=0) + tl.sum(q2 * q2, axis=0)
+        + tl.sum(q3 * q3, axis=0) + tl.sum(q4 * q4, axis=0)
+    )
+    inv_q = tl.rsqrt(q_sq * (1.0 / 2560.0) + EPS_QUERY)
+
+    kn0 = (k0 * inv_k * tl.load(KeyGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+    kn1 = (k1 * inv_k * tl.load(KeyGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+    kn2 = (k2 * inv_k * tl.load(KeyGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+    kn3 = (k3 * inv_k * tl.load(KeyGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+    kn4 = (k4 * inv_k * tl.load(KeyGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+
+    qn0 = (q0 * inv_q * tl.load(QueryGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+    qn1 = (q1 * inv_q * tl.load(QueryGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+    qn2 = (q2 * inv_q * tl.load(QueryGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+    qn3 = (q3 * inv_q * tl.load(QueryGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+    qn4 = (q4 * inv_q * tl.load(QueryGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+
+    dot = (
+        tl.sum((kn0 * qn0).to(tl.bfloat16).to(tl.float32), axis=0)
+        + tl.sum((kn1 * qn1).to(tl.bfloat16).to(tl.float32), axis=0)
+        + tl.sum((kn2 * qn2).to(tl.bfloat16).to(tl.float32), axis=0)
+        + tl.sum((kn3 * qn3).to(tl.bfloat16).to(tl.float32), axis=0)
+        + tl.sum((kn4 * qn4).to(tl.bfloat16).to(tl.float32), axis=0)
+    )
+    gate_f = (dot.to(tl.bfloat16).to(tl.float32) * _INV_SQRT_2560).to(tl.bfloat16).to(tl.float32)
+    is_nan = gate_f != gate_f
+    sign = tl.where(gate_f > 0.0, 1.0, tl.where(gate_f < 0.0, -1.0, 0.0))
+    clamped = tl.maximum(tl.abs(gate_f), 1.0e-6)
+    shaped = tl.where(is_nan, gate_f, (tl.sqrt(clamped).to(tl.bfloat16).to(tl.float32) * sign).to(tl.bfloat16).to(tl.float32))
+    sig_bf16 = tl.sigmoid(shaped).to(tl.bfloat16)
+    sig_f = sig_bf16.to(tl.float32)
+    tl.store(SigGate + token * 4 + stream, sig_f)
+
+    val_base = token * 2560
+    g0 = (sig_bf16 * tl.load(Value + val_base + 0 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
+    g1 = (sig_bf16 * tl.load(Value + val_base + 1 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
+    g2 = (sig_bf16 * tl.load(Value + val_base + 2 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
+    g3 = (sig_bf16 * tl.load(Value + val_base + 3 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
+    g4 = (sig_bf16 * tl.load(Value + val_base + 4 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
+    g_sq = (
+        tl.sum(g0 * g0, axis=0) + tl.sum(g1 * g1, axis=0) + tl.sum(g2 * g2, axis=0)
+        + tl.sum(g3 * g3, axis=0) + tl.sum(g4 * g4, axis=0)
+    )
+    inv_g = tl.rsqrt(g_sq * (1.0 / 2560.0) + EPS_CONV)
+
+    tl.store(Normalized + row_base + 0 * 512 + offs, (g0 * inv_g * tl.load(ConvGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16))
+    tl.store(Normalized + row_base + 1 * 512 + offs, (g1 * inv_g * tl.load(ConvGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16))
+    tl.store(Normalized + row_base + 2 * 512 + offs, (g2 * inv_g * tl.load(ConvGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16))
+    tl.store(Normalized + row_base + 3 * 512 + offs, (g3 * inv_g * tl.load(ConvGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16))
+    tl.store(Normalized + row_base + 4 * 512 + offs, (g4 * inv_g * tl.load(ConvGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16))
+
+
+@triton.autotune(configs=[_PLE_TRITON_CONFIG], key=[])
+@triton.jit
+def _ple_combine_output_5x512(
+    Value, SigGate, Convolved, Residual, Out, ResGain, NormOut,
+    EPS_RES: tl.constexpr, ADD_RESIDUAL: tl.constexpr, EMIT_NORM: tl.constexpr,
+):
+    """Recompute gated value from SigGate, combine with short_conv, and optionally add/RMSNorm residual."""
+    token = tl.program_id(0).to(tl.int64)
+    stream = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, 512)
+    stream_base = stream * 2560
+    row_base = token * 10240 + stream_base
+    val_base = token * 2560
+
+    sig = tl.load(SigGate + token * 4 + stream)
+    # Inactive rows store sentinel -1.0; live NaN satisfies (sig != -1.0) and propagates cleanly.
+    active = sig != -1.0
+    sig_bf16 = sig.to(tl.bfloat16)
+
+    c0 = tl.load(Convolved + row_base + 0 * 512 + offs).to(tl.bfloat16)
+    c1 = tl.load(Convolved + row_base + 1 * 512 + offs).to(tl.bfloat16)
+    c2 = tl.load(Convolved + row_base + 2 * 512 + offs).to(tl.bfloat16)
+    c3 = tl.load(Convolved + row_base + 3 * 512 + offs).to(tl.bfloat16)
+    c4 = tl.load(Convolved + row_base + 4 * 512 + offs).to(tl.bfloat16)
+
+    if active:
+        d0 = ((sig_bf16 * tl.load(Value + val_base + 0 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c0).to(tl.bfloat16)
+        d1 = ((sig_bf16 * tl.load(Value + val_base + 1 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c1).to(tl.bfloat16)
+        d2 = ((sig_bf16 * tl.load(Value + val_base + 2 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c2).to(tl.bfloat16)
+        d3 = ((sig_bf16 * tl.load(Value + val_base + 3 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c3).to(tl.bfloat16)
+        d4 = ((sig_bf16 * tl.load(Value + val_base + 4 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c4).to(tl.bfloat16)
+    else:
+        d0, d1, d2, d3, d4 = c0, c1, c2, c3, c4
+
+    if ADD_RESIDUAL:
+        u0 = (tl.load(Residual + row_base + 0 * 512 + offs).to(tl.bfloat16) + d0).to(tl.bfloat16)
+        u1 = (tl.load(Residual + row_base + 1 * 512 + offs).to(tl.bfloat16) + d1).to(tl.bfloat16)
+        u2 = (tl.load(Residual + row_base + 2 * 512 + offs).to(tl.bfloat16) + d2).to(tl.bfloat16)
+        u3 = (tl.load(Residual + row_base + 3 * 512 + offs).to(tl.bfloat16) + d3).to(tl.bfloat16)
+        u4 = (tl.load(Residual + row_base + 4 * 512 + offs).to(tl.bfloat16) + d4).to(tl.bfloat16)
+    else:
+        u0, u1, u2, u3, u4 = d0, d1, d2, d3, d4
+
+    tl.store(Out + row_base + 0 * 512 + offs, u0)
+    tl.store(Out + row_base + 1 * 512 + offs, u1)
+    tl.store(Out + row_base + 2 * 512 + offs, u2)
+    tl.store(Out + row_base + 3 * 512 + offs, u3)
+    tl.store(Out + row_base + 4 * 512 + offs, u4)
+
+    if EMIT_NORM:
+        f0 = u0.to(tl.float32)
+        f1 = u1.to(tl.float32)
+        f2 = u2.to(tl.float32)
+        f3 = u3.to(tl.float32)
+        f4 = u4.to(tl.float32)
+        r_sq = (
+            tl.sum(f0 * f0, axis=0) + tl.sum(f1 * f1, axis=0) + tl.sum(f2 * f2, axis=0)
+            + tl.sum(f3 * f3, axis=0) + tl.sum(f4 * f4, axis=0)
+        )
+        inv_r = tl.rsqrt(r_sq * (1.0 / 2560.0) + EPS_RES)
+        tl.store(NormOut + row_base + 0 * 512 + offs, (f0 * inv_r * tl.load(ResGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16))
+        tl.store(NormOut + row_base + 1 * 512 + offs, (f1 * inv_r * tl.load(ResGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16))
+        tl.store(NormOut + row_base + 2 * 512 + offs, (f2 * inv_r * tl.load(ResGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16))
+        tl.store(NormOut + row_base + 3 * 512 + offs, (f3 * inv_r * tl.load(ResGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16))
+        tl.store(NormOut + row_base + 4 * 512 + offs, (f4 * inv_r * tl.load(ResGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16))
+
+
 class PreparedPLE:
     """Recorded PLE lookup, BF16 projections, canonical gates, and convolution.
 
@@ -479,6 +670,75 @@ class PreparedPLE:
         self.sequence_rows = torch.arange(
             sequences, dtype=torch.int32, device=self.device
         ).view(1, -1)
+        self._max_seqs = sequences
+        self._seq_block = triton.next_power_of_2(max(1, sequences))
+        self._fused_triton = (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_capability(self.device) == (12, 0)
+            and sequences <= 512
+        )
+        self._residual_norm_gain: torch.Tensor | None = None
+        self._residual_norm_eps: float = 1e-6
+        self._norm_gains: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if self._fused_triton:
+            self._norm_gains = _ple_norm_gains(module)
+            sig_dummy = torch.empty((self.tokens, 4), dtype=torch.float32, device=self.device)
+            warmup_triton(
+                _ple_gate_norm_5x512.fn,
+                (
+                    scratch.key, source.view(self.tokens, 10240), scratch.value,
+                    self._norm_gains[0], self._norm_gains[1], self._norm_gains[2],
+                    metadata.query_start_loc, metadata.convolution_slots,
+                    metadata.num_seqs, metadata.num_tokens,
+                    scratch.normalized, sig_dummy,
+                ),
+                (self.tokens, 4, 1),
+                EPS_KEY=float(module.norm_key.eps),
+                EPS_QUERY=float(module.norm_query.eps),
+                EPS_CONV=float(module.norm_conv.eps),
+                MAX_SEQS=self._max_seqs,
+                SEQ_BLOCK=self._seq_block,
+                num_warps=4,
+                num_stages=2,
+            )
+            warmup_triton(
+                _ple_combine_output_5x512.fn,
+                (
+                    scratch.value, sig_dummy, scratch.convolved,
+                    source.view(self.tokens, 10240), scratch.output,
+                    self._norm_gains[0], scratch.gated,
+                ),
+                (self.tokens, 4, 1),
+                EPS_RES=1e-6,
+                ADD_RESIDUAL=True,
+                EMIT_NORM=False,
+                num_warps=4,
+                num_stages=2,
+            )
+
+    def prepare_residual_norm(self, norm_gain: torch.Tensor, *, eps: float) -> None:
+        """Fuse Layer 1's attn_hc grouped RMSNorm into the PLE residual-add kernel on SM120."""
+        if not self._fused_triton:
+            return
+        if tuple(norm_gain.shape) != (10240,) or norm_gain.dtype != torch.float32 or norm_gain.device != self.device:
+            raise ValueError("PLE fused residual norm requires FP32 [10240] gain on the PLE device")
+        self._residual_norm_gain = norm_gain
+        self._residual_norm_eps = float(eps)
+        sig_dummy = torch.empty((self.tokens, 4), dtype=torch.float32, device=self.device)
+        warmup_triton(
+            _ple_combine_output_5x512.fn,
+            (
+                self.scratch.value, sig_dummy, self.scratch.convolved,
+                self.source.view(self.tokens, 10240), self.scratch.output,
+                norm_gain, self.scratch.gated,
+            ),
+            (self.tokens, 4, 1),
+            EPS_RES=self._residual_norm_eps,
+            ADD_RESIDUAL=True,
+            EMIT_NORM=True,
+            num_warps=4,
+            num_stages=2,
+        )
 
     def _prepare_binding(self, plan, args, session, name, public_bind, *,
                          attribute, bind_plan=False, workspace=None):
@@ -556,7 +816,68 @@ class PreparedPLE:
             la_live_rows, self.prefetch_mailbox,
         )
 
+    def _run_short_conv(self, normalized: torch.Tensor, metadata, partitions) -> torch.Tensor:
+        if partitions is None:
+            convolved = torch.empty_like(normalized)
+            gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=normalized.device)
+                for shape, stride, dtype in self.convolution_scratch)
+            short_conv_out(normalized, self.module.conv1d.weight.squeeze(1), metadata.query_start_loc,
+                metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens, metadata.fresh,
+                metadata.num_seqs, metadata.num_tokens, self.state, convolved, gathered, request_ids,
+                None, self.convolution_plan.handle)
+            return convolved
+        values = tuple(convolution(part.gather(normalized), part.metadata)
+            for part, convolution in zip(partitions.parts, self.convolutions, strict=True))
+        return partitions.combine(values)
+
+    def _run_fused(self, source: torch.Tensor, metadata, partitions, *, add_residual: bool, emit_norm: bool):
+        embedding = self.embedding_lookup(source, metadata)
+        key = self.key_projection(embedding)
+        value = self.value_projection(embedding)
+        residual_2d = source.view(self.tokens, 10240)
+        normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
+        sig_gate = torch.empty((self.tokens, 4), dtype=torch.float32, device=source.device)
+        key_gain, query_gain, conv_gain = self._norm_gains
+        torch.library.wrap_triton(_ple_gate_norm_5x512)[(self.tokens, 4, 1)](
+            key, residual_2d, value, key_gain, query_gain, conv_gain,
+            metadata.query_start_loc, metadata.convolution_slots,
+            metadata.num_seqs, metadata.num_tokens,
+            normalized, sig_gate,
+            EPS_KEY=float(self.module.norm_key.eps),
+            EPS_QUERY=float(self.module.norm_query.eps),
+            EPS_CONV=float(self.module.norm_conv.eps),
+            MAX_SEQS=self._max_seqs,
+            SEQ_BLOCK=self._seq_block,
+        )
+        convolved = self._run_short_conv(normalized, metadata, partitions)
+        out = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
+        norm_out = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device) if emit_norm else out
+        res_gain = self._residual_norm_gain if emit_norm else key_gain
+        torch.library.wrap_triton(_ple_combine_output_5x512)[(self.tokens, 4, 1)](
+            value, sig_gate, convolved, residual_2d, out, res_gain, norm_out,
+            EPS_RES=self._residual_norm_eps if emit_norm else 1e-6,
+            ADD_RESIDUAL=add_residual,
+            EMIT_NORM=emit_norm,
+        )
+        return out, (norm_out if emit_norm else None)
+
+    def add_to_residual(
+        self, residual: torch.Tensor, metadata, partitions=None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Add PLE contribution to residual, optionally emitting Layer 1's pre-normalized residual."""
+        if getattr(self, "_fused_triton", False):
+            return self._run_fused(
+                residual, metadata, partitions,
+                add_residual=True,
+                emit_norm=self._residual_norm_gain is not None,
+            )
+        residual.add_(self(residual, metadata, partitions))
+        return residual, None
+
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
+        if getattr(self, "_fused_triton", False):
+            out, _ = self._run_fused(source, metadata, partitions, add_residual=False, emit_norm=False)
+            return out
         embedding = self.embedding_lookup(source, metadata)
         key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
         value = self.value_projection(embedding)
@@ -574,18 +895,7 @@ class PreparedPLE:
             & (token_rows < metadata.num_tokens)).any(dim=1, keepdim=True)
         gated = gated.masked_fill(~live, 0)
         normalized = normalized.masked_fill(~live, 0)
-        if partitions is None:
-            convolved = torch.empty_like(normalized)
-            gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-                for shape, stride, dtype in self.convolution_scratch)
-            short_conv_out(normalized, self.module.conv1d.weight.squeeze(1), metadata.query_start_loc,
-                metadata.convolution_slots, metadata.fresh, metadata.accepted_tokens, metadata.fresh,
-                metadata.num_seqs, metadata.num_tokens, self.state, convolved, gathered, request_ids,
-                None, self.convolution_plan.handle)
-        else:
-            values = tuple(convolution(part.gather(normalized), part.metadata)
-                for part, convolution in zip(partitions.parts, self.convolutions, strict=True))
-            convolved = partitions.combine(values)
+        convolved = self._run_short_conv(normalized, metadata, partitions)
         return gated + convolved
 
 

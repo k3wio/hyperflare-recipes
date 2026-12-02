@@ -681,6 +681,9 @@ class PreparedDecoder:
             partitions=getattr(state, "ple_partitions", None),
             runtime=runtime if barrier_runtime is None else barrier_runtime, coordinator=coordinator,
             lookahead_inputs=lookahead_inputs if state.mode == "prefill" else None)
+        if not self.row_shard_dma and not self.pipelined_prefill and len(self.layers) > 1:
+            layer1_hc = self.layers[1][0]
+            self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
         if self.sample:
             final_hc_scratch = (
                 replace(layer_scratch.hyperconnection.rows(self.shard_tokens),
@@ -929,7 +932,10 @@ class PreparedDecoder:
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
             if index == 1:
-                residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
+                if hasattr(self.ple, "add_to_residual"):
+                    residual, _ = self.ple.add_to_residual(residual, runtime.ple, getattr(runtime, "ple_partitions", None))
+                else:
+                    residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                 res_a, res_b = residual[:h], residual[h:]
                 norm_a = norm_b = None
             prev_feat_a = None
@@ -1088,7 +1094,10 @@ class PreparedDecoder:
         if 0 in self.context_layers:
             features = residual.view(-1, 4, 2560).mean(dim=1)
             self.context_capture(capture, features, self.context_layers.index(0) * 2560)
-        residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
+        if hasattr(self.ple, "add_to_residual"):
+            residual, _ = self.ple.add_to_residual(residual, runtime.ple, getattr(runtime, "ple_partitions", None))
+        else:
+            residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
 
         # Rank-local shard selection uses persistent per-rank index tensors so AOT
         # compiles a single graph shared across all TP ranks.
@@ -1272,8 +1281,13 @@ class PreparedDecoder:
             fused_reductions = getattr(self, "fused_reductions", None)
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
-                    residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
-                    normalized = None
+                    if hasattr(self.ple, "add_to_residual"):
+                        residual, normalized = self.ple.add_to_residual(
+                            residual, runtime.ple, getattr(runtime, "ple_partitions", None)
+                        )
+                    else:
+                        residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
+                        normalized = None
                 mixed, injection, attn_av, attn_as = attn_hc.mix_runtime_mxfp8(residual, normalized)
                 attn_enc = None if attn_av is None else make_mxfp8_encoded_bases(attn_av, attn_as)
                 if index % 4 != 3:
