@@ -306,14 +306,23 @@ class PreparedAttention:
             use_sharded and isinstance(workspace, ScratchArena) and workspace.overlap
             and workspace is projection_workspace and qsa_shard_mode == "group"
         )
-        self.accepts_input_encoded = (
-            input_encoded is not None
-            and not sm103.is_sm103(source.device)
-            and projection_workspace is not None
-            and not will_concurrent
-            and not will_parallel_group
-            and all(isinstance(weights[key], MXFP8LinearWeight) for key in ("qkv_proj", "indexer.index_qk_proj"))
+        mxfp8_input_keys = frozenset(
+            key for key in ("qkv_proj", "indexer.index_qk_proj")
+            if isinstance(weights[key], MXFP8LinearWeight)
         )
+        self._input_encoded_keys = (
+            mxfp8_input_keys
+            if (
+                input_encoded is not None
+                and not sm103.is_sm103(source.device)
+                and projection_workspace is not None
+                and not will_concurrent
+                and not will_parallel_group
+                and mxfp8_input_keys
+            )
+            else frozenset()
+        )
+        self.accepts_input_encoded = bool(self._input_encoded_keys)
 
         self.projections = {}
         def projection(source, weight, output, key, *, encoded=None):
@@ -327,7 +336,7 @@ class PreparedAttention:
                             ("indexer.index_qk_proj", scratch.projected_index)):
             self.projections[key] = projection(
                 source, weights[key], output, key,
-                encoded=input_encoded if self.accepts_input_encoded else None,
+                encoded=input_encoded if key in self._input_encoded_keys else None,
             )
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
@@ -488,13 +497,17 @@ class PreparedAttention:
         )
         return query, gate, key, value
 
+    def _run_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
+        if input_encoded_bases is not None and key in self._input_encoded_keys:
+            return self.projections[key](source, encoded_bases=input_encoded_bases)
+        return self.projections[key](source)
+
     def pre_gather_runtime(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> RowGatherStage:
         """Run local QKV/index projections, KV/compressed cache updates, and row-split selection."""
         if self.cache_only or self.sharded is None or self.sharded.mode != "row":
             raise ValueError("pre_gather_runtime requires non-cache-only row-split QSA")
-        enc_kw = {"encoded_bases": input_encoded_bases} if (self.accepts_input_encoded and input_encoded_bases is not None) else {}
-        projected_index = self.projections["indexer.index_qk_proj"](source, **enc_kw)
-        projected_qkv = self.projections["qkv_proj"](source, **enc_kw)
+        projected_index = self._run_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+        projected_qkv = self._run_input_proj("qkv_proj", source, input_encoded_bases)
         query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
@@ -531,7 +544,6 @@ class PreparedAttention:
     def __call__(self, source: torch.Tensor, metadata, *, input_encoded_bases=None) -> torch.Tensor | None:
         if not self.cache_only and self.sharded is not None and self.sharded.mode == "row":
             return self.post_gather_runtime(self.pre_gather_runtime(source, metadata, input_encoded_bases=input_encoded_bases))
-        enc_kw = {"encoded_bases": input_encoded_bases} if (self.accepts_input_encoded and input_encoded_bases is not None) else {}
         pending_sharded = None
         if self.sharded is not None and self.sharded.overlap:
             if self.parallel_projections is not None:
@@ -540,15 +552,15 @@ class PreparedAttention:
                     parallel_projections=self.parallel_projections,
                 )
             else:
-                projected_index = self.projections["indexer.index_qk_proj"](source, **enc_kw)
+                projected_index = self._run_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
                 _, pending_sharded = self.sharded.start_group_selection(
                     source, projected_index, metadata, self.constants, self.workspace_bytes,
                 )
-                projected_qkv = self.projections["qkv_proj"](source, **enc_kw)
+                projected_qkv = self._run_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
         elif self.concurrent is None:
-            projected_index = self.projections["indexer.index_qk_proj"](source, **enc_kw)
-            projected_qkv = self.projections["qkv_proj"](source, **enc_kw)
+            projected_index = self._run_input_proj("indexer.index_qk_proj", source, input_encoded_bases)
+            projected_qkv = self._run_input_proj("qkv_proj", source, input_encoded_bases)
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)

@@ -290,6 +290,7 @@ class PreparedGDN:
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
         self.accepts_input_encoded = False
+        self._input_encoded_keys: frozenset[str] = frozenset()
         will_parallel = (
             prepare_projections and self.fused_qkvz and mode == "decode" and self.tokens <= 16
             and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap
@@ -301,15 +302,19 @@ class PreparedGDN:
             ("in_proj_qkvz", "in_proj_ba") if self.fused_qkvz else
             ("in_proj_qkv", "in_proj_z", "in_proj_ba")
         )
+        mxfp8_input_keys = frozenset(
+            key for key in input_keys if isinstance(projections[key], MXFP8LinearWeight)
+        )
         if (
             input_encoded is not None
             and prepare_projections
             and not will_parallel
             and not sm103.is_sm103(self.device)
             and projection_workspace is not None
-            and all(isinstance(projections[key], MXFP8LinearWeight) for key in input_keys)
+            and mxfp8_input_keys
         ):
             self.accepts_input_encoded = True
+            self._input_encoded_keys = mxfp8_input_keys
 
         def projection(key, inputs, output):
             weight = projections[key]
@@ -320,7 +325,7 @@ class PreparedGDN:
                 return UnquantizedProjection(inputs, weight, output, **options)
             encoded_arg = (
                 self.output_encoding if key == "out_proj"
-                else (input_encoded if self.accepts_input_encoded else None)
+                else (input_encoded if key in self._input_encoded_keys else None)
             )
             return QuantizedProjection(inputs, weight, output, activation_mode="auto",
                                        allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
@@ -622,18 +627,22 @@ class PreparedGDN:
     def _functional(self, source, *, records=None, metadata=None, partitions=None, input_encoded_bases=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
-        enc_kw = {"encoded_bases": input_encoded_bases} if (self.accepts_input_encoded and input_encoded_bases is not None) else {}
+        def _run_input_proj(key):
+            if input_encoded_bases is not None and key in self._input_encoded_keys:
+                return self.projections[key](source, encoded_bases=input_encoded_bases)
+            return self.projections[key](source)
+
         if self.fused_qkvzba:
-            packed = self.projections["in_proj_qkvzba"](source, **enc_kw)
+            packed = _run_input_proj("in_proj_qkvzba")
             qkvz, ba = packed.split((16384 // self.world_size, 96 // self.world_size), dim=-1)
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)
         else:
-            qkvz = self.projections["in_proj_qkvz"](source, **enc_kw) if self.fused_qkvz else None
+            qkvz = _run_input_proj("in_proj_qkvz") if self.fused_qkvz else None
             if qkvz is None:
-                projected = self.projections["in_proj_qkv"](source, **enc_kw)
-                z = self.projections["in_proj_z"](source, **enc_kw)
-            ba = self.projections["in_proj_ba"](source, **enc_kw)
+                projected = _run_input_proj("in_proj_qkv")
+                z = _run_input_proj("in_proj_z")
+            ba = _run_input_proj("in_proj_ba")
         if qkvz is not None:
             projected, z = qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
         b, a = ba.chunk(2, dim=-1)

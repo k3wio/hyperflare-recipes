@@ -449,7 +449,7 @@ class PreparedDecoder:
             not sharded_hc
             and source.is_cuda
             and not sm103.is_sm103(source.device)
-            and (state.mode == "prefill" or getattr(session, "native_dense_activations", False))
+            and getattr(session, "native_dense_activations", False)
         ):
             from b12x.quantization import mxfp8
 
