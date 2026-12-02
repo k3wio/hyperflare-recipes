@@ -787,7 +787,10 @@ def test_qwen38_decoder_fused_gr_and_row_shard_dma_steering() -> None:
                 weights=torch.zeros((mixed_sh.shape[0], 10), dtype=torch.float32),
             )
 
-        def run_gathered_runtime(self, src, ids, wts):
+        def gate_shard_runtime(self, mixed_sh):
+            return torch.zeros((mixed_sh.shape[0], 1), dtype=torch.bfloat16)
+
+        def run_gathered_runtime(self, src, ids, wts, *, shared_gate=None):
             return torch.zeros((src.shape[0], hidden), dtype=torch.bfloat16)
 
     def _make_attn(out_a: torch.Tensor, out_b: torch.Tensor):

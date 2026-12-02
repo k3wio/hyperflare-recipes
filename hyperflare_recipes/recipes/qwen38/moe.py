@@ -119,7 +119,7 @@ class PreparedSharedExpert(PreparedMLP):
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
-                 input_encoded=None):
+                 input_encoded=None, gate_source: torch.Tensor | None = None):
         if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, 2560]")
         def geometry(weight):
@@ -153,7 +153,11 @@ class PreparedSharedExpert(PreparedMLP):
             workspace=projection_workspace, activation_mode="auto",
             encoded=input_encoded if self.accepts_input_encoded else None)
         self.output = scratch.output
-        self.gate_projection = UnquantizedProjection(source, weights.gate, self.gate_logits,
+        gate_input = source if gate_source is None else gate_source
+        if gate_input.ndim != 2 or gate_input.shape[1] != 2560 or gate_input.dtype != torch.bfloat16:
+            raise ValueError("shared expert gate_source must be BF16 [gate_tokens, 2560]")
+        gate_out = self.gate_logits[:gate_input.shape[0]]
+        self.gate_projection = UnquantizedProjection(gate_input, weights.gate, gate_out,
             session=session, name=f"{name}.shared_gate")
 
     def functional(self, *, session):
@@ -162,9 +166,12 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = self.gate_logits = self.projected = None
         return self
 
-    def project_runtime(self, source, *, encoded_bases=None):
+    def project_mlp_runtime(self, source, *, encoded_bases=None):
         up_kw = {"encoded_bases": encoded_bases} if (self.accepts_input_encoded and encoded_bases is not None) else {}
-        return super().__call__(source, **up_kw), self.gate_projection(source)
+        return super().__call__(source, **up_kw)
+
+    def project_runtime(self, source, *, encoded_bases=None):
+        return self.project_mlp_runtime(source, encoded_bases=encoded_bases), self.gate_projection(source)
 
     @staticmethod
     def finish_runtime(projected, gate, routed=None):
@@ -213,7 +220,8 @@ class PreparedQwenMoe:
         )
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace,
-            input_encoded=None if will_concurrent_shared else input_encoded)
+            input_encoded=None if will_concurrent_shared else input_encoded,
+            gate_source=router_source if self.router_tokens < source.shape[0] else None)
         self.accepts_input_encoded = self.shared.accepts_input_encoded
         self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids,
             scratch.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
@@ -260,10 +268,19 @@ class PreparedQwenMoe:
         """Project and select top-k routes for a row-sharded or full token slice."""
         return self.routing(self.router_projection(source))
 
+    def gate_shard_runtime(self, source: torch.Tensor) -> torch.Tensor:
+        """Project the scalar shared-expert gate logit for a row-sharded token slice."""
+        return self.shared.gate_projection(source)
+
     def run_gathered_runtime(self, source: torch.Tensor, route_ids: torch.Tensor,
-                             route_weights: torch.Tensor) -> torch.Tensor:
-        """Execute shared and routed experts using precomputed top-k routes."""
-        projected, gate = self.shared.project_runtime(source)
+                             route_weights: torch.Tensor, *,
+                             shared_gate: torch.Tensor | None = None) -> torch.Tensor:
+        """Execute shared and routed experts using precomputed top-k routes (and optional precomputed shared gate)."""
+        if shared_gate is None:
+            projected, gate = self.shared.project_runtime(source)
+        else:
+            projected = self.shared.project_mlp_runtime(source)
+            gate = shared_gate
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, route_ids, route_weights)
             shared = self.shared.finish_runtime(projected, gate)

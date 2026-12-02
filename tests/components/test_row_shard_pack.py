@@ -19,10 +19,36 @@ from hyperflare_recipes.components.row_shard_pack import (
 
 def test_packed_bf16_route_columns_validation():
     assert packed_bf16_route_columns(2560, 10) == 2600
+    assert packed_bf16_route_columns(2560, 10, include_shared_gate=True) == 2624
     assert packed_bf16_route_columns(128, 2) == 136
     for hidden, top_k in ((0, 10), (-16, 10), (2564, 10), (2560, 0), (2560, 1), (2560, 9)):
         with pytest.raises(ValueError):
             packed_bf16_route_columns(hidden, top_k)
+
+
+def test_pack_unpack_bf16_routes_and_shared_gate_cpu_bit_exact():
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    rows, hidden, top_k = 32, 2560, 10
+    acts = (torch.randn((rows, hidden), generator=gen) * 0.5).bfloat16()
+    ids = torch.randint(0, 512, (rows, top_k), generator=gen, dtype=torch.int32)
+    weights = torch.randn((rows, top_k), generator=gen, dtype=torch.float32)
+    gate = (torch.randn((rows, 1), generator=gen) * 2.0).bfloat16()
+    gate[0, 0] = -0.0
+
+    packed = pack_bf16_routes(acts, ids, weights, gate)
+    assert packed.shape == (rows, 2624)
+    assert packed.dtype is torch.bfloat16
+    assert packed.is_contiguous()
+
+    gathered = torch.cat((packed[:16], packed[16:]), dim=0)
+    out_acts, out_ids, out_weights, out_gate = unpack_bf16_routes(
+        gathered, hidden=hidden, top_k=top_k, has_shared_gate=True
+    )
+
+    assert torch.equal(out_acts.view(torch.uint16), acts.view(torch.uint16))
+    assert torch.equal(out_ids, ids)
+    assert torch.equal(out_weights.view(torch.int32), weights.view(torch.int32))
+    assert torch.equal(out_gate.view(torch.uint16), gate.view(torch.uint16))
 
 
 def test_pack_unpack_bf16_routes_cpu_bit_exact():

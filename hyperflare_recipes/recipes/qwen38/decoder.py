@@ -501,7 +501,7 @@ class PreparedDecoder:
             from hyperflare_recipes.components.row_shard_pack import packed_bf16_route_columns
 
             candidate_shard = half // shard.world_size
-            ffn_cols = packed_bf16_route_columns(2560, 10)
+            ffn_cols = packed_bf16_route_columns(2560, 10, include_shared_gate=True)
             dev = scratch.hidden.device
             cand_ffn_sh = torch.empty((candidate_shard, ffn_cols), dtype=torch.bfloat16, device=dev)
             cand_ffn_full = torch.empty((half, ffn_cols), dtype=torch.bfloat16, device=dev)
@@ -656,7 +656,8 @@ class PreparedDecoder:
                 else:
                     mlp_hc_plans = _hc_plans(mlp_hc)
                     moe_plans = _moe_plans(moe)
-                    router_plans = _non_none(moe.router_projection.plan, moe.routing.plan)
+                    shared_gate_plan = getattr(getattr(getattr(moe, "shared", None), "gate_projection", None), "plan", None)
+                    router_plans = _non_none(moe.router_projection.plan, moe.routing.plan, shared_gate_plan)
                     sh_hidden = layer_scratch.hidden[:self.shard_tokens]
                     rs_att_0 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.0")
@@ -1301,7 +1302,8 @@ class PreparedDecoder:
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
             mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
             routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
-            ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights)
+            gate_a_sh = moe.gate_shard_runtime(mixed_a_sh)
+            ffn_pack_a = pack_bf16_routes(mixed_a_sh, routes_a_sh.ids, routes_a_sh.weights, gate_a_sh)
             att_b_sh = ops.rs_att_1.finish(p_rs_att_b, ffn_pack_a)
 
             p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_b_sh,), clone=False)
@@ -1310,17 +1312,22 @@ class PreparedDecoder:
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b_sh, attn_inj_b)
             mixed_b_sh, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
             routes_b_sh = moe.route_shard_runtime(mixed_b_sh)
-            ffn_pack_b = pack_bf16_routes(mixed_b_sh, routes_b_sh.ids, routes_b_sh.weights)
+            gate_b_sh = moe.gate_shard_runtime(mixed_b_sh)
+            ffn_pack_b = pack_bf16_routes(mixed_b_sh, routes_b_sh.ids, routes_b_sh.weights, gate_b_sh)
             ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, ffn_pack_b)
 
             p_ag_ffn_b = ops.ag_ffn_1.start(ffn_pack_b, dependencies=(ffn_full_a,), clone=False)
-            moe_src_a, ids_a, wts_a = unpack_bf16_routes(ffn_full_a, hidden=2560, top_k=10)
-            moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a)
+            moe_src_a, ids_a, wts_a, gate_a = unpack_bf16_routes(
+                ffn_full_a, hidden=2560, top_k=10, has_shared_gate=True
+            )
+            moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a, shared_gate=gate_a)
             ffn_full_b = ops.ag_ffn_1.finish(p_ag_ffn_b, moe_a)
 
             p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(ffn_full_b,), clone=False)
-            moe_src_b, ids_b, wts_b = unpack_bf16_routes(ffn_full_b, hidden=2560, top_k=10)
-            moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b)
+            moe_src_b, ids_b, wts_b, gate_b = unpack_bf16_routes(
+                ffn_full_b, hidden=2560, top_k=10, has_shared_gate=True
+            )
+            moe_b = moe.run_gathered_runtime(moe_src_b, ids_b, wts_b, shared_gate=gate_b)
             mlp_a_sh = ops.rs_mlp_0.finish(p_rs_mlp_a, moe_b)
 
             p_rs_mlp_b = ops.rs_mlp_1.start(moe_b, dependencies=(mlp_a_sh,), clone=False)
