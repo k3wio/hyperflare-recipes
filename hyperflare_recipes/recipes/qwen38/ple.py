@@ -347,11 +347,12 @@ def _ple_gate_norm_5x512(
     QueryStartLoc, ConvSlots, NumSeqs, NumTokens,
     Normalized, SigGate,
     EPS_KEY: tl.constexpr, EPS_QUERY: tl.constexpr, EPS_CONV: tl.constexpr,
-    MAX_SEQS: tl.constexpr, SEQ_BLOCK: tl.constexpr,
+    MAX_SEQS: tl.constexpr, SEQ_BLOCK: tl.constexpr, EVICT: tl.constexpr,
 ):
     """Fused PLE key/query RMSNorm, shaped sigmoid gate, value gating, and conv RMSNorm."""
-    token = tl.program_id(0).to(tl.int64)
-    stream = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    token = pid // 4
+    stream = pid % 4
     offs = tl.arange(0, 512)
     stream_base = stream * 2560
     row_base = token * 10240 + stream_base
@@ -371,26 +372,26 @@ def _ple_gate_norm_5x512(
     if not live:
         zeros = tl.zeros((512,), dtype=tl.bfloat16)
         for chunk in tl.static_range(5):
-            tl.store(Normalized + row_base + chunk * 512 + offs, zeros)
+            tl.store(Normalized + row_base + chunk * 512 + offs, zeros, eviction_policy="evict_first" if EVICT else "")
         tl.store(SigGate + token * 4 + stream, -1.0)
         return
 
-    k0 = tl.load(Key + row_base + 0 * 512 + offs).to(tl.float32)
-    k1 = tl.load(Key + row_base + 1 * 512 + offs).to(tl.float32)
-    k2 = tl.load(Key + row_base + 2 * 512 + offs).to(tl.float32)
-    k3 = tl.load(Key + row_base + 3 * 512 + offs).to(tl.float32)
-    k4 = tl.load(Key + row_base + 4 * 512 + offs).to(tl.float32)
+    k0 = tl.load(Key + row_base + 0 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    k1 = tl.load(Key + row_base + 1 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    k2 = tl.load(Key + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    k3 = tl.load(Key + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    k4 = tl.load(Key + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     k_sq = (
         tl.sum(k0 * k0, axis=0) + tl.sum(k1 * k1, axis=0) + tl.sum(k2 * k2, axis=0)
         + tl.sum(k3 * k3, axis=0) + tl.sum(k4 * k4, axis=0)
     )
     inv_k = tl.rsqrt(k_sq * (1.0 / 2560.0) + EPS_KEY)
 
-    q0 = tl.load(Query + row_base + 0 * 512 + offs).to(tl.float32)
-    q1 = tl.load(Query + row_base + 1 * 512 + offs).to(tl.float32)
-    q2 = tl.load(Query + row_base + 2 * 512 + offs).to(tl.float32)
-    q3 = tl.load(Query + row_base + 3 * 512 + offs).to(tl.float32)
-    q4 = tl.load(Query + row_base + 4 * 512 + offs).to(tl.float32)
+    q0 = tl.load(Query + row_base + 0 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    q1 = tl.load(Query + row_base + 1 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    q2 = tl.load(Query + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    q3 = tl.load(Query + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
+    q4 = tl.load(Query + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     q_sq = (
         tl.sum(q0 * q0, axis=0) + tl.sum(q1 * q1, axis=0) + tl.sum(q2 * q2, axis=0)
         + tl.sum(q3 * q3, axis=0) + tl.sum(q4 * q4, axis=0)
@@ -454,11 +455,11 @@ def _ple_gate_norm_5x512(
     )
     inv_g = tl.rsqrt(g_sq * (1.0 / 2560.0) + EPS_CONV)
 
-    tl.store(Normalized + row_base + 0 * 512 + offs, (g0 * inv_g * tl.load(ConvGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16))
-    tl.store(Normalized + row_base + 1 * 512 + offs, (g1 * inv_g * tl.load(ConvGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16))
-    tl.store(Normalized + row_base + 2 * 512 + offs, (g2 * inv_g * tl.load(ConvGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16))
-    tl.store(Normalized + row_base + 3 * 512 + offs, (g3 * inv_g * tl.load(ConvGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16))
-    tl.store(Normalized + row_base + 4 * 512 + offs, (g4 * inv_g * tl.load(ConvGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16))
+    tl.store(Normalized + row_base + 0 * 512 + offs, (g0 * inv_g * tl.load(ConvGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+    tl.store(Normalized + row_base + 1 * 512 + offs, (g1 * inv_g * tl.load(ConvGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+    tl.store(Normalized + row_base + 2 * 512 + offs, (g2 * inv_g * tl.load(ConvGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+    tl.store(Normalized + row_base + 3 * 512 + offs, (g3 * inv_g * tl.load(ConvGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+    tl.store(Normalized + row_base + 4 * 512 + offs, (g4 * inv_g * tl.load(ConvGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
 
 
 @triton.autotune(configs=[_PLE_TRITON_CONFIG], key=[])
@@ -466,10 +467,12 @@ def _ple_gate_norm_5x512(
 def _ple_combine_output_5x512(
     Value, SigGate, Convolved, Residual, Out, ResGain, NormOut,
     EPS_RES: tl.constexpr, ADD_RESIDUAL: tl.constexpr, EMIT_NORM: tl.constexpr,
+    EVICT: tl.constexpr,
 ):
     """Recompute gated value from SigGate, combine with short_conv, and optionally add/RMSNorm residual."""
-    token = tl.program_id(0).to(tl.int64)
-    stream = tl.program_id(1).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    token = pid // 4
+    stream = pid % 4
     offs = tl.arange(0, 512)
     stream_base = stream * 2560
     row_base = token * 10240 + stream_base
@@ -480,11 +483,11 @@ def _ple_combine_output_5x512(
     active = sig != -1.0
     sig_bf16 = sig.to(tl.bfloat16)
 
-    c0 = tl.load(Convolved + row_base + 0 * 512 + offs).to(tl.bfloat16)
-    c1 = tl.load(Convolved + row_base + 1 * 512 + offs).to(tl.bfloat16)
-    c2 = tl.load(Convolved + row_base + 2 * 512 + offs).to(tl.bfloat16)
-    c3 = tl.load(Convolved + row_base + 3 * 512 + offs).to(tl.bfloat16)
-    c4 = tl.load(Convolved + row_base + 4 * 512 + offs).to(tl.bfloat16)
+    c0 = tl.load(Convolved + row_base + 0 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16)
+    c1 = tl.load(Convolved + row_base + 1 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16)
+    c2 = tl.load(Convolved + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16)
+    c3 = tl.load(Convolved + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16)
+    c4 = tl.load(Convolved + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16)
 
     if active:
         d0 = ((sig_bf16 * tl.load(Value + val_base + 0 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16) + c0).to(tl.bfloat16)
@@ -496,11 +499,11 @@ def _ple_combine_output_5x512(
         d0, d1, d2, d3, d4 = c0, c1, c2, c3, c4
 
     if ADD_RESIDUAL:
-        u0 = (tl.load(Residual + row_base + 0 * 512 + offs).to(tl.bfloat16) + d0).to(tl.bfloat16)
-        u1 = (tl.load(Residual + row_base + 1 * 512 + offs).to(tl.bfloat16) + d1).to(tl.bfloat16)
-        u2 = (tl.load(Residual + row_base + 2 * 512 + offs).to(tl.bfloat16) + d2).to(tl.bfloat16)
-        u3 = (tl.load(Residual + row_base + 3 * 512 + offs).to(tl.bfloat16) + d3).to(tl.bfloat16)
-        u4 = (tl.load(Residual + row_base + 4 * 512 + offs).to(tl.bfloat16) + d4).to(tl.bfloat16)
+        u0 = (tl.load(Residual + row_base + 0 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16) + d0).to(tl.bfloat16)
+        u1 = (tl.load(Residual + row_base + 1 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16) + d1).to(tl.bfloat16)
+        u2 = (tl.load(Residual + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16) + d2).to(tl.bfloat16)
+        u3 = (tl.load(Residual + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16) + d3).to(tl.bfloat16)
+        u4 = (tl.load(Residual + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.bfloat16) + d4).to(tl.bfloat16)
     else:
         u0, u1, u2, u3, u4 = d0, d1, d2, d3, d4
 
@@ -699,6 +702,7 @@ class PreparedPLE:
         self._norm_gains: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if self._fused_triton:
             self._norm_gains = _ple_norm_gains(module)
+            self._evict_l2 = self.tokens >= 2048
             sig_dummy = torch.empty((self.tokens, 4), dtype=torch.float32, device=self.device)
             warmup_triton(
                 _ple_gate_norm_5x512.fn,
@@ -709,29 +713,32 @@ class PreparedPLE:
                     metadata.num_seqs, metadata.num_tokens,
                     scratch.normalized, sig_dummy,
                 ),
-                (self.tokens, 4, 1),
+                (self.tokens * 4, 1, 1),
                 EPS_KEY=float(module.norm_key.eps),
                 EPS_QUERY=float(module.norm_query.eps),
                 EPS_CONV=float(module.norm_conv.eps),
                 MAX_SEQS=self._max_seqs,
                 SEQ_BLOCK=self._seq_block,
+                EVICT=self._evict_l2,
                 num_warps=4,
                 num_stages=2,
             )
-            warmup_triton(
-                _ple_combine_output_5x512.fn,
-                (
-                    scratch.value, sig_dummy, scratch.convolved,
-                    source.view(self.tokens, 10240), scratch.output,
-                    self._norm_gains[0], scratch.gated,
-                ),
-                (self.tokens, 4, 1),
-                EPS_RES=1e-6,
-                ADD_RESIDUAL=True,
-                EMIT_NORM=False,
-                num_warps=4,
-                num_stages=2,
-            )
+            for add_residual in (False, True):
+                warmup_triton(
+                    _ple_combine_output_5x512.fn,
+                    (
+                        scratch.value, sig_dummy, scratch.convolved,
+                        source.view(self.tokens, 10240), scratch.output,
+                        self._norm_gains[0], scratch.gated,
+                    ),
+                    (self.tokens * 4, 1, 1),
+                    EPS_RES=1e-6,
+                    ADD_RESIDUAL=add_residual,
+                    EMIT_NORM=False,
+                    EVICT=self._evict_l2,
+                    num_warps=4,
+                    num_stages=2,
+                )
 
     def prepare_residual_norm(self, norm_gain: torch.Tensor, *, eps: float) -> None:
         """Fuse Layer 1's attn_hc grouped RMSNorm into the PLE residual-add kernel on SM120."""
@@ -749,10 +756,11 @@ class PreparedPLE:
                 self.source.view(self.tokens, 10240), self.scratch.output,
                 norm_gain, self.scratch.gated,
             ),
-            (self.tokens, 4, 1),
+            (self.tokens * 4, 1, 1),
             EPS_RES=self._residual_norm_eps,
             ADD_RESIDUAL=True,
             EMIT_NORM=True,
+            EVICT=self._evict_l2,
             num_warps=4,
             num_stages=2,
         )
@@ -855,7 +863,7 @@ class PreparedPLE:
         normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.float32, device=source.device)
         key_gain, query_gain, conv_gain = self._norm_gains
-        torch.library.wrap_triton(_ple_gate_norm_5x512)[(self.tokens, 4, 1)](
+        torch.library.wrap_triton(_ple_gate_norm_5x512)[(self.tokens * 4, 1, 1)](
             key, residual_2d, value, key_gain, query_gain, conv_gain,
             metadata.query_start_loc, metadata.convolution_slots,
             metadata.num_seqs, metadata.num_tokens,
@@ -865,16 +873,18 @@ class PreparedPLE:
             EPS_CONV=float(self.module.norm_conv.eps),
             MAX_SEQS=self._max_seqs,
             SEQ_BLOCK=self._seq_block,
+            EVICT=self._evict_l2,
         )
         convolved = self._run_short_conv(normalized, metadata, partitions)
         out = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device)
         norm_out = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=source.device) if emit_norm else out
         res_gain = self._residual_norm_gain if emit_norm else key_gain
-        torch.library.wrap_triton(_ple_combine_output_5x512)[(self.tokens, 4, 1)](
+        torch.library.wrap_triton(_ple_combine_output_5x512)[(self.tokens * 4, 1, 1)](
             value, sig_gate, convolved, residual_2d, out, res_gain, norm_out,
             EPS_RES=self._residual_norm_eps if emit_norm else 1e-6,
             ADD_RESIDUAL=add_residual,
             EMIT_NORM=emit_norm,
+            EVICT=self._evict_l2,
         )
         return out, (norm_out if emit_norm else None)
 

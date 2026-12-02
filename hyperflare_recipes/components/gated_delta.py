@@ -303,7 +303,7 @@ class PreparedGDN:
                 }
                 self.fused_qkvzba = False
                 self.fused_qkvz = True
-            elif isinstance(combined, torch.Tensor):
+            elif isinstance(combined, torch.Tensor) and combined.shape[0] == qkvz_width + ba_width:
                 projections = {
                     **{k: v for k, v in projections.items() if k != "in_proj_qkvzba"},
                     "in_proj_qkvz": combined[:qkvz_width],

@@ -22,7 +22,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 @triton.autotune(
-    configs=[triton.Config({}, num_warps=4, num_stages=2)],
+    configs=[triton.Config({}, num_warps=1, num_stages=2)],
     key=[],
 )
 @triton.jit
@@ -228,8 +228,18 @@ class PreparedHyperconnectionGate:
             and weight.dtype == torch.bfloat16
             and normalized.dtype == torch.bfloat16
             and output.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and normalized.is_contiguous()
+            and output.is_contiguous()
         )
-        if triton_eligible and rows == 1 and rank == 320 and hidden % 4 == 0 and projected_down is not None:
+        if (
+            triton_eligible
+            and rows == 1
+            and rank == 320
+            and hidden % 4 == 0
+            and projected_down is not None
+            and projected_down.stride(1) == 1
+        ):
             self._triton_mode = "m1_gemv"
             self.fuses_scaled_silu = True
             self.implementation = "triton_m1_gemv"
@@ -240,7 +250,7 @@ class PreparedHyperconnectionGate:
                 (hidden // 4,),
                 H=hidden,
                 BH=4,
-                num_warps=4,
+                num_warps=1,
                 num_stages=2,
             )
             return

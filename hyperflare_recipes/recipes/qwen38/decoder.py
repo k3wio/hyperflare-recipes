@@ -255,6 +255,10 @@ class DecoderScratch:
 _PIPELINED_PREFILL_MIN_TOKENS = 4096
 
 
+@triton.autotune(
+    configs=[triton.Config({}, num_warps=4, num_stages=2)],
+    key=[],
+)
 @triton.jit
 def _aux_copy_rows_2560_kernel(SRC, DST, ROWS: tl.constexpr):
     """Copy ROWS x 2560 BF16 (1280 INT32) rows using a bounded CTA count on the aux stream."""
@@ -275,8 +279,10 @@ def _aux_copy_prefix(src: torch.Tensor, dst: torch.Tensor, stream_handle: int) -
     if not src.is_cuda:
         dst[:rows].copy_(src)
         return
-    with torch.cuda.stream(torch.cuda.ExternalStream(int(stream_handle))):
-        _aux_copy_rows_2560_kernel[(32,)](
+    auxiliary = torch.cuda.ExternalStream(int(stream_handle), device=src.device)
+    auxiliary.wait_stream(torch.cuda.current_stream(src.device))
+    with torch.cuda.stream(auxiliary):
+        _aux_copy_rows_2560_kernel.fn[(32,)](
             src.view(torch.int32),
             dst.view(torch.int32),
             ROWS=rows,
@@ -522,8 +528,10 @@ class PreparedDecoder:
         self._row_shard_final_hidden_gather_0 = self._row_shard_final_hidden_gather_1 = None
         self._final_row_reduce = None
         self._final_row_runtime = barrier_runtime if barrier_runtime is not None else runtime
+        self._row_shard_runtime = runtime
         self._final_row_coordinator = coordinator
         self._final_row_name = f"{name}.final_row_reduce"
+        self._row_shard_name = name
         from .decoder_state import PreparedDecoderState
 
         self._single_row_final_mixer = (
@@ -583,7 +591,7 @@ class PreparedDecoder:
                 if self._split_att_rs_1 and scratch.hidden.is_cuda:
                     half_st = candidate_shard // 2
                     warmup_triton(
-                        _aux_copy_rows_2560_kernel,
+                        _aux_copy_rows_2560_kernel.fn,
                         (
                             scratch.hidden[:half_st].view(torch.int32),
                             scratch.hidden[:candidate_shard].view(torch.int32),
@@ -592,6 +600,12 @@ class PreparedDecoder:
                         ROWS=half_st,
                         num_warps=4,
                         num_stages=2,
+                    )
+                if scratch.hidden.is_cuda:
+                    from hyperflare_recipes.components.row_shard_pack import warmup_bf16_routes_gate
+
+                    warmup_bf16_routes_gate(
+                        candidate_shard, half, hidden=2560, top_k=10, device=dev
                     )
                 s0 = shard.rank * candidate_shard
                 self._shard_offset_a = s0
@@ -1124,12 +1138,37 @@ class PreparedDecoder:
         ):
             if op is not None:
                 op.functional(session=session)
-        # Defer 20 KB single-row reduce declaration until functional() so classic MTP
-        # attaching residual_output before functional() never leaves an orphaned collective.
+        # Defer final residual collective decision until functional() so classic MTP
+        # attaching residual_output after __init__ reverts cleanly to full residual
+        # gather without leaving an orphaned collective plan.
         if (
             self.row_shard_dma
+            and self.residual_output is not None
             and self._row_shard_final_res_gather_0 is None
-            and self._single_row_residual
+            and not self.last_layer_cache_only
+        ):
+            from hyperflare_recipes.components.collectives import PreparedChunkedGatherShards
+
+            self._single_row_residual = False
+            self.state.prepare_residual(self.scratch.residual, single_row=False)
+            half_res = self.scratch.residual[:self.half_tokens]
+            sh_res = half_res[:self.shard_tokens]
+            self._row_shard_final_res_gather_0 = PreparedChunkedGatherShards(
+                sh_res, half_res,
+                runtime=self._row_shard_runtime, session=session,
+                coordinator=self._final_row_coordinator,
+                name=f"{self._row_shard_name}.final_res_gather.0",
+            ).functional(session=session)
+            self._row_shard_final_res_gather_1 = PreparedChunkedGatherShards(
+                sh_res, half_res,
+                runtime=self._row_shard_runtime, session=session,
+                coordinator=self._final_row_coordinator,
+                name=f"{self._row_shard_name}.final_res_gather.1",
+            ).functional(session=session)
+        elif (
+            self.row_shard_dma
+            and self._row_shard_final_res_gather_0 is None
+            and (self._single_row_final_mixer or self._single_row_residual)
             and self.residual_output is None
             and self._final_row_reduce is None
             and self._final_row_runtime is not None
@@ -1541,7 +1580,7 @@ class PreparedDecoder:
                 )
                 moe_a = moe.run_gathered_runtime(moe_src_a, ids_a, wts_a, shared_gate=gate_a)
                 att_b_0 = ops.rs_att_1.finish(p_rs_att_b0, moe_a)
-                att_b_1 = ops.rs_att_1b.finish(p_rs_att_b1, moe_a)
+                att_b_1 = ops.rs_att_1b.finish(p_rs_att_b1, att_b_0)
                 p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(att_b_0, att_b_1), clone=False)
                 att_b_sh[half_st:].copy_(att_b_1)
             else:

@@ -28,6 +28,10 @@ def packed_bf16_route_columns(hidden: int, top_k: int, *, include_shared_gate: b
     return ((base + 1 + PACKED_GATE_ALIGN_BF16 - 1) // PACKED_GATE_ALIGN_BF16) * PACKED_GATE_ALIGN_BF16
 
 
+_PACK_TRITON_CONFIG = triton.Config({}, num_warps=4)
+
+
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
 @triton.jit
 def _pack_bf16_routes_kernel(
     HIDDEN,
@@ -53,6 +57,7 @@ def _pack_bf16_routes_kernel(
     tl.store(out_row + H_I32 + K + k_idx, tl.load(WEIGHTS + row * K + k_idx, mask=k_mask), mask=k_mask)
 
 
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
 @triton.jit
 def _unpack_bf16_routes_kernel(
     PACKED,
@@ -78,6 +83,7 @@ def _unpack_bf16_routes_kernel(
     tl.store(WEIGHTS + row * K + k_idx, tl.load(in_row + H_I32 + K + k_idx, mask=k_mask), mask=k_mask)
 
 
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
 @triton.jit
 def _pack_bf16_routes_gate_kernel(
     HIDDEN,
@@ -106,6 +112,7 @@ def _pack_bf16_routes_gate_kernel(
     tl.store(out_row + H_I32 + 2 * K, gate_bits)
 
 
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
 @triton.jit
 def _unpack_bf16_routes_gate_kernel(
     PACKED,
@@ -188,7 +195,6 @@ def pack_bf16_routes(
             top_k,
             total_i32,
             triton.next_power_of_2(top_k),
-            num_warps=4,
         )
     else:
         torch.library.wrap_triton(_pack_bf16_routes_kernel)[(rows,)](
@@ -200,7 +206,6 @@ def pack_bf16_routes(
             top_k,
             total_i32,
             triton.next_power_of_2(top_k),
-            num_warps=4,
         )
     return out
 
@@ -246,7 +251,6 @@ def unpack_bf16_routes(
             top_k,
             total_i32,
             triton.next_power_of_2(top_k),
-            num_warps=4,
         )
         return acts, ids, weights, gate
     torch.library.wrap_triton(_unpack_bf16_routes_kernel)[(rows,)](
@@ -258,6 +262,45 @@ def unpack_bf16_routes(
         top_k,
         total_i32,
         triton.next_power_of_2(top_k),
-        num_warps=4,
     )
     return acts, ids, weights
+
+
+def warmup_bf16_routes_gate(rows_sh: int, rows_full: int, *, hidden: int, top_k: int, device: torch.device) -> None:
+    """Pre-warm pack/unpack shared-gate Triton kernels before CUDA graph capture."""
+    from ignition.preparation.triton import warmup_triton
+
+    total_bf16_cols = packed_bf16_route_columns(hidden, top_k, include_shared_gate=True)
+    h_i32 = hidden // 2
+    total_i32 = total_bf16_cols // 2
+    k_pow2 = triton.next_power_of_2(top_k)
+    acts_sh = torch.empty((rows_sh, h_i32), dtype=torch.int32, device=device)
+    ids_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
+    wts_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
+    gate_sh = torch.empty((rows_sh, 1), dtype=torch.bfloat16, device=device)
+    packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=device)
+    warmup_triton(
+        _pack_bf16_routes_gate_kernel.fn,
+        (acts_sh, ids_sh, wts_sh, gate_sh, packed_sh),
+        (rows_sh,),
+        H_I32=h_i32,
+        K=top_k,
+        TOTAL_I32=total_i32,
+        K_POW2=k_pow2,
+        num_warps=4,
+    )
+    packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=device)
+    acts_full = torch.empty((rows_full, h_i32), dtype=torch.int32, device=device)
+    ids_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
+    wts_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
+    gate_full = torch.empty((rows_full, 1), dtype=torch.bfloat16, device=device)
+    warmup_triton(
+        _unpack_bf16_routes_gate_kernel.fn,
+        (packed_full, acts_full, ids_full, wts_full, gate_full),
+        (rows_full,),
+        H_I32=h_i32,
+        K=top_k,
+        TOTAL_I32=total_i32,
+        K_POW2=k_pow2,
+        num_warps=4,
+    )

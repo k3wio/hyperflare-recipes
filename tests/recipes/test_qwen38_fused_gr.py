@@ -127,6 +127,12 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
         def contiguous(self):
             return self
 
+        def is_contiguous(self):
+            return True
+
+        def stride(self, dim):
+            return 1 if dim == 1 else self.shape[1]
+
     rank, hidden, streams = 320, 2560, 4
     weight = _FakeCudaTensor((streams * hidden, rank))
 
