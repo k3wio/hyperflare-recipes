@@ -183,6 +183,7 @@ class PreparedGDN:
         partitions=None,
         prepare_projections: bool = True,
         gdn_buffers=None,
+        input_encoded=None,
     ) -> None:
         self.world_size = 48 // module.num_v_heads
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
@@ -288,6 +289,28 @@ class PreparedGDN:
             self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
+        self.accepts_input_encoded = False
+        will_parallel = (
+            prepare_projections and self.fused_qkvz and mode == "decode" and self.tokens <= 16
+            and isinstance(projection_workspace, ScratchArena) and projection_workspace.overlap
+            and all(isinstance(projections[key], MXFP8LinearWeight)
+                    for key in ("in_proj_qkvz", "in_proj_ba"))
+        )
+        input_keys = (
+            ("in_proj_qkvzba",) if self.fused_qkvzba else
+            ("in_proj_qkvz", "in_proj_ba") if self.fused_qkvz else
+            ("in_proj_qkv", "in_proj_z", "in_proj_ba")
+        )
+        if (
+            input_encoded is not None
+            and prepare_projections
+            and not will_parallel
+            and not sm103.is_sm103(self.device)
+            and projection_workspace is not None
+            and all(isinstance(projections[key], MXFP8LinearWeight) for key in input_keys)
+        ):
+            self.accepts_input_encoded = True
+
         def projection(key, inputs, output):
             weight = projections[key]
             options = dict(session=session, name=f"{name}.{key}")
@@ -295,9 +318,13 @@ class PreparedGDN:
                 return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(inputs, weight, output, **options)
+            encoded_arg = (
+                self.output_encoding if key == "out_proj"
+                else (input_encoded if self.accepts_input_encoded else None)
+            )
             return QuantizedProjection(inputs, weight, output, activation_mode="auto",
                                        allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
-                                       workspace=projection_workspace, encoded=self.output_encoding if key == "out_proj" else None, **options)
+                                       workspace=projection_workspace, encoded=encoded_arg, **options)
 
         if prepare_projections:
             if self.fused_qkvzba:
@@ -592,20 +619,21 @@ class PreparedGDN:
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded
 
-    def _functional(self, source, *, records=None, metadata=None, partitions=None):
+    def _functional(self, source, *, records=None, metadata=None, partitions=None, input_encoded_bases=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
+        enc_kw = {"encoded_bases": input_encoded_bases} if (self.accepts_input_encoded and input_encoded_bases is not None) else {}
         if self.fused_qkvzba:
-            packed = self.projections["in_proj_qkvzba"](source)
+            packed = self.projections["in_proj_qkvzba"](source, **enc_kw)
             qkvz, ba = packed.split((16384 // self.world_size, 96 // self.world_size), dim=-1)
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)
         else:
-            qkvz = self.projections["in_proj_qkvz"](source) if self.fused_qkvz else None
+            qkvz = self.projections["in_proj_qkvz"](source, **enc_kw) if self.fused_qkvz else None
             if qkvz is None:
-                projected = self.projections["in_proj_qkv"](source)
-                z = self.projections["in_proj_z"](source)
-            ba = self.projections["in_proj_ba"](source)
+                projected = self.projections["in_proj_qkv"](source, **enc_kw)
+                z = self.projections["in_proj_z"](source, **enc_kw)
+            ba = self.projections["in_proj_ba"](source, **enc_kw)
         if qkvz is not None:
             projected, z = qkvz.split((10240 // self.world_size, 6144 // self.world_size), dim=-1)
         b, a = ba.chunk(2, dim=-1)
@@ -632,9 +660,11 @@ class PreparedGDN:
             return self.projections["out_proj"](gated)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
 
-    def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None,
+                 input_encoded_bases=None) -> torch.Tensor:
         if getattr(self, "_functional_requested", False):
-            return self._functional(source, records=records, metadata=metadata, partitions=partitions)
+            return self._functional(source, records=records, metadata=metadata, partitions=partitions,
+                                    input_encoded_bases=input_encoded_bases)
         if records is not None or metadata is not None or partitions is not None:
             raise ValueError("runtime GDN operands require functional execution")
         scratch = self.scratch

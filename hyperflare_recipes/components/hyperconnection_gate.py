@@ -19,31 +19,64 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 class PreparedHyperconnectionGate:
-    def __init__(self, source, weight, normalized, output, workspace, *, session, name):
+    def __init__(self, source, weight, normalized, output, workspace, *, session, name,
+                 emit_mxfp8: bool = False):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
         if remainder:
             raise ValueError("normalized width must contain complete residual streams")
-        self.plan = hyperconnection_gate.plan(hyperconnection_gate.Query(
-            max_rows=rows, rank=rank, hidden_size=hidden, streams=streams))
+        self.emit_mxfp8 = bool(emit_mxfp8)
+        if self.emit_mxfp8 and hidden % 32 != 0:
+            raise ValueError("MXFP8 hyperconnection gate emission requires hidden % 32 == 0")
+        invocation = FrozenMapping({"emit_mxfp8": True}) if self.emit_mxfp8 else FrozenMapping()
+        self.plan = hyperconnection_gate.plan(
+            hyperconnection_gate.Query(
+                max_rows=rows, rank=rank, hidden_size=hidden, streams=streams
+            ),
+            invocation=invocation,
+        )
         self.weight, self.output, self.workspace = weight, output, workspace
+        self.a_values = (
+            torch.zeros((rows, hidden), dtype=torch.float8_e4m3fn, device=source.device)
+            if self.emit_mxfp8 else None
+        )
+        self.a_scales = (
+            torch.full((rows, hidden // 32), 127, dtype=torch.uint8, device=source.device)
+            if self.emit_mxfp8 else None
+        )
 
         def benchmark(state):
             inputs = benchmark_resource(session,
-                ("hyperconnection_gate", str(source.device), rows, rank, hidden, streams),
-                lambda: HyperconnectionGateInputs(source, normalized, output, workspace))
+                ("hyperconnection_gate", str(source.device), rows, rank, hidden, streams, self.emit_mxfp8),
+                lambda: HyperconnectionGateInputs(source, normalized, output, workspace, emit_mxfp8=self.emit_mxfp8))
             return inputs.call(state, weight)
+
+        if self.emit_mxfp8:
+            a_values, a_scales = self.a_values, self.a_scales
+            prepare_call = lambda state: PreparedCall(
+                run=lambda: state.run_mxfp8(
+                    source, weight, normalized, output, a_values, a_scales, workspace
+                )
+            )
+        else:
+            prepare_call = lambda state: PreparedCall(
+                run=lambda: state.run(source, weight, normalized, output, workspace)
+            )
 
         declare(session, (self.plan.request(
             name=name,
-            prepare_call=lambda state: PreparedCall(
-                run=lambda: state.run(source, weight, normalized, output, workspace)),
+            prepare_call=prepare_call,
             benchmark_call=benchmark,
         ),))
 
     def functional(self, *, session):
+        del session
         self.output_shape, self.workspace_shape = tuple(self.output.shape), tuple(self.workspace.shape)
+        if self.emit_mxfp8:
+            self.a_values_shape = tuple(self.a_values.shape)
+            self.a_scales_shape = tuple(self.a_scales.shape)
+            self.a_values = self.a_scales = None
         self.output = self.workspace = None
         return self
 
@@ -52,6 +85,24 @@ class PreparedHyperconnectionGate:
         workspace = torch.empty(self.workspace_shape, dtype=normalized.dtype, device=normalized.device)
         return hyperconnection_gate.run(source, self.weight, normalized, out=output,
                                        workspace=workspace, plan=self.plan)
+
+    def call_mxfp8(self, source, normalized):
+        if not self.emit_mxfp8:
+            raise ValueError("PreparedHyperconnectionGate was not prepared with emit_mxfp8=True")
+        output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
+        a_values = torch.empty(self.a_values_shape, dtype=torch.float8_e4m3fn, device=normalized.device)
+        a_scales = torch.empty(self.a_scales_shape, dtype=torch.uint8, device=normalized.device)
+        workspace = torch.empty(self.workspace_shape, dtype=normalized.dtype, device=normalized.device)
+        return hyperconnection_gate.run_mxfp8(
+            source,
+            self.weight,
+            normalized,
+            out=output,
+            a_values=a_values,
+            a_scales=a_scales,
+            workspace=workspace,
+            plan=self.plan,
+        )
 
 
 class PreparedShardedHyperconnectionGate:
