@@ -248,3 +248,41 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         output = norm(hidden, gate, live=torch.tensor([count], dtype=torch.int32))
         assert torch.equal(output[:count], hidden[:count])
         assert not output[count:].any()
+
+
+def test_slice_mxfp8_weight_rows_zero_copy_tp2_qkvzba_split():
+    from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components.weights import slice_mxfp8_weight_rows
+
+    # TP2 packed in_proj_qkvzba: 8192 (qkvz) + 48 (ba) = 8240 rows, K = 2560 (20 k_tiles).
+    out_features, in_features = 8240, 2560
+    row_tiles = (out_features + 127) // 128  # 65
+    k_tiles = in_features // 128  # 20
+    values = torch.arange(out_features * in_features, dtype=torch.uint8).view(out_features, in_features, 1).view(torch.float8_e4m3fn)
+    scale_rows = torch.arange(out_features * (in_features // 32), dtype=torch.uint8).view(1, out_features, in_features // 32).view(torch.float8_e8m0fnu)
+    scale_phys = torch.arange(row_tiles * k_tiles * 512, dtype=torch.uint8).view(1, row_tiles, k_tiles, 32, 4, 4)
+    scale_mma = scale_phys.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+    combined = MXFP8LinearWeight(
+        MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma),
+        in_features, in_features, out_features,
+    )
+
+    qkvz = slice_mxfp8_weight_rows(combined, 0, 8192)
+    ba = slice_mxfp8_weight_rows(combined, 8192, 8240)
+
+    assert qkvz.out_features == 8192 and ba.out_features == 48
+    assert qkvz.weight.values.data_ptr() == values.data_ptr()
+    assert ba.weight.values.data_ptr() == values.data_ptr() + 8192 * in_features
+    assert torch.equal(qkvz.weight.values.view(torch.uint8), values[:8192].view(torch.uint8))
+    assert torch.equal(ba.weight.values.view(torch.uint8), values[8192:].view(torch.uint8))
+    assert qkvz.weight.scale_rows.stride() == (8192 * (in_features // 32), in_features // 32, 1)
+    assert ba.weight.scale_rows.stride() == (48 * (in_features // 32), in_features // 32, 1)
+    assert qkvz.weight.scale_mma.shape == (32, 4, 64, 4, k_tiles, 1)
+    assert qkvz.weight.scale_mma.stride() == (16, 4, k_tiles * 512, 1, 512, 64 * k_tiles * 512)
+    assert ba.weight.scale_mma.shape == (32, 4, 1, 4, k_tiles, 1)
+    assert ba.weight.scale_mma.stride() == (16, 4, k_tiles * 512, 1, 512, 1 * k_tiles * 512)
+    assert ba.weight.scale_mma.data_ptr() == scale_phys.data_ptr() + 64 * k_tiles * 512
+
+    with pytest.raises(ValueError, match="invalid MXFP8 row slice"):
+        slice_mxfp8_weight_rows(combined, 64, 128)

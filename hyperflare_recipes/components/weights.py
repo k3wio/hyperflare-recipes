@@ -580,6 +580,67 @@ def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     return MXFP8LinearWeight(quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=persistent_empty), columns, padded, rows)
 
 
+def slice_mxfp8_weight_rows(weight, start: int, end: int):
+    """Return a zero-copy MXFP8LinearWeight view over output rows ``[start, end)``.
+
+    Requires a 128-row-aligned ``start`` and canonical untiled dense-GEMM scale
+    layout so the sliced ``values``, ``scale_rows``, and ``scale_mma`` views
+    share storage without allocating extra GPU memory.
+    """
+    import torch
+    from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    if not isinstance(weight, MXFP8LinearWeight):
+        raise ValueError("slice_mxfp8_weight_rows requires an MXFP8LinearWeight")
+    if weight.weight.values_tiled is not None:
+        raise ValueError("slice_mxfp8_weight_rows requires untiled MXFP8LinearWeight storage")
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or start < 0
+        or start % 128 != 0
+        or not start < end <= weight.out_features
+    ):
+        raise ValueError(
+            f"invalid MXFP8 row slice [{start}, {end}) for out_features={weight.out_features}"
+        )
+    rows = end - start
+    src = weight.weight
+    if src.values.ndim != 3 or src.values.shape[2] != 1:
+        raise ValueError(f"expected single-group MXFP8 values [M, K, 1], got {tuple(src.values.shape)}")
+    values = src.values[start:end]
+    if src.scale_rows is None:
+        scale_rows = None
+    else:
+        k_sf = int(src.scale_rows.shape[2])
+        scale_rows = src.scale_rows[:, start:end, :].as_strided((1, rows, k_sf), (rows * k_sf, k_sf, 1))
+    tile_start = start // 128
+    tile_end = (end + 127) // 128
+    row_tiles = tile_end - tile_start
+    if src.scale_mma.device.type == "cuda":
+        phys = mxfp8.dense_scale_storage(src.scale_mma)
+    else:
+        full_row_tiles, k_tiles = int(src.scale_mma.shape[2]), int(src.scale_mma.shape[4])
+        phys = src.scale_mma.view(torch.uint8).as_strided(
+            (1, full_row_tiles, k_tiles, 32, 4, 4),
+            (full_row_tiles * k_tiles * 512, k_tiles * 512, 512, 16, 4, 1),
+        )
+    k_tiles = int(phys.shape[2])
+    phys_slice = phys[:, tile_start:tile_end].as_strided(
+        (1, row_tiles, k_tiles, 32, 4, 4),
+        (row_tiles * k_tiles * 512, k_tiles * 512, 512, 16, 4, 1),
+    )
+    scale_mma = phys_slice.view(src.scale_mma.dtype).permute(3, 4, 1, 5, 2, 0)
+    return MXFP8LinearWeight(
+        MXFP8Rows(values=values, scale_rows=scale_rows, scale_mma=scale_mma),
+        weight.in_features,
+        weight.padded_in_features,
+        rows,
+    )
+
+
 def _read_mode():
     """Checkpoint transport for a rank process that allocates only on its own GPU.
 

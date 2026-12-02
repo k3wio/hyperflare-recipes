@@ -125,6 +125,11 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
+            pack_gdn_ba = (
+                device.type == "cuda"
+                and torch.cuda.get_device_capability(device)[0] == 12
+                and (16480 // shard.world_size) % 16 == 0
+            )
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight", "lm_head.weight"),
                        (None, slice(*shard.partition(248320))))
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
@@ -157,7 +162,10 @@ class ModelWeights:
                     module.num_k_heads //= shard.world_size
                     module.num_v_heads //= shard.world_size
                     module.conv_dim //= shard.world_size
-                attention = load_projections(attention_prefix)
+                if layer % 4 == 3:
+                    attention = load_projections(attention_prefix)
+                else:
+                    attention = load_projections(attention_prefix, pack_ba=pack_gdn_ba)
                 moe = QwenMoeWeights.load(loader, layer)
                 module = tree.get_submodule(f"{prefix}.mlp")
                 module.gate.weight = torch.nn.Parameter(moe.router, requires_grad=False)
@@ -650,6 +658,23 @@ class PreparedDecoder:
             and last_index >= 0
             and last_index % 4 == 3
         )
+        packed_gdn_scratch = None
+        if (
+            state.mode != "prefill"
+            and hasattr(layer_scratch.gdn, "projected_qkvz")
+            and layer_scratch.gdn.projected_qkvz.shape[0] < 256
+            and getattr(state, "gdn_partitions", None) is None
+            and any("in_proj_qkvzba" in lw.attention for lw in weights.layers)
+        ):
+            from hyperflare_recipes.components.gated_delta import GDNScratch
+
+            packed_gdn_scratch = GDNScratch.allocate(
+                layer_scratch.gdn.projected_qkvz.shape[0],
+                scratch.hidden.device,
+                world_size=self.world_size,
+                output=layer_scratch.gdn.output,
+                pack_ba=True,
+            )
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             layer_row_shard = self.row_shard_dma and index >= 1
@@ -665,8 +690,13 @@ class PreparedDecoder:
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
                     input_encoded=layer_input_encoded)
             else:
+                gdn_scratch = (
+                    packed_gdn_scratch
+                    if packed_gdn_scratch is not None and "in_proj_qkvzba" in layer_weights.attention
+                    else layer_scratch.gdn
+                )
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
-                    layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
+                    gdn_scratch, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,

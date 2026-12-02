@@ -283,6 +283,35 @@ class PreparedGDN:
 
         from b12x.gemm.blockscaled import MXFP8LinearWeight
 
+        qkvz_width = 16384 // world_size
+        ba_width = 96 // world_size
+        if (
+            self.fused_qkvzba
+            and (mode == "prefill" or self.tokens >= 256 or partitions is not None)
+            and qkvz_width % 128 == 0
+            and scratch.projected_qkvz.is_contiguous()
+            and scratch.projected_ba.is_contiguous()
+        ):
+            combined = projections["in_proj_qkvzba"]
+            if isinstance(combined, MXFP8LinearWeight) and combined.weight.values_tiled is None:
+                from hyperflare_recipes.components.weights import slice_mxfp8_weight_rows
+
+                projections = {
+                    **{k: v for k, v in projections.items() if k != "in_proj_qkvzba"},
+                    "in_proj_qkvz": slice_mxfp8_weight_rows(combined, 0, qkvz_width),
+                    "in_proj_ba": slice_mxfp8_weight_rows(combined, qkvz_width, qkvz_width + ba_width),
+                }
+                self.fused_qkvzba = False
+                self.fused_qkvz = True
+            elif isinstance(combined, torch.Tensor):
+                projections = {
+                    **{k: v for k, v in projections.items() if k != "in_proj_qkvzba"},
+                    "in_proj_qkvz": combined[:qkvz_width],
+                    "in_proj_ba": combined[qkvz_width : qkvz_width + ba_width],
+                }
+                self.fused_qkvzba = False
+                self.fused_qkvz = True
+
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
                 and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
