@@ -731,7 +731,7 @@ class PreparedDecoder:
                     projection_workspace=workspaces, prefill=state.mode == "prefill",
                     input_encoded=layer_input_encoded,
                     router_tokens=self.shard_tokens if layer_row_shard else None,
-                    reserve_sms=4 if layer_row_shard else 0)
+                    reserve_sms=4 if self.pipelined_prefill else 0)
                 mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, hc_scratch,
                     priming_state=hc_res, session=session, name=f"{prefix}.mlp_hc",
                     runtime=runtime, coordinator=coordinator,

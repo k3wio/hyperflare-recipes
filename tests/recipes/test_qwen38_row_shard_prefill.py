@@ -107,9 +107,19 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
 
     def build(*, tokens=4096, world_size=2, supports_row_shard=True, layer_outputs=None,
               sample=True, overlap=True, maintain_draft_state=False):
+        from hyperflare_recipes.recipes.qwen38 import moe as moe_mod
+
         decoder_mod, weights, _scratch, state, qsa_states, _ = _build_stub_decoder_env(
             monkeypatch, tokens=tokens, rows=1, hc_lowrank=320, world_size=world_size,
         )
+        moe_reserve_sms = []
+        orig_moe = moe_mod.PreparedQwenMoe
+
+        def recording_moe(*args, **kwargs):
+            moe_reserve_sms.append(kwargs.get("reserve_sms"))
+            return orig_moe(*args, **kwargs)
+
+        monkeypatch.setattr(moe_mod, "PreparedQwenMoe", recording_moe)
         state.maintain_draft_state = maintain_draft_state
         scratch = BF16Scratch(tokens, rows=1)
         monkeypatch.setattr(decoder_mod, "_is_dma_runtime", lambda rt: isinstance(rt, FakeRowShardDMA))
@@ -139,6 +149,7 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
             verification=sample, sample=sample, runtime=runtime,
             layer_outputs=layer_outputs,
         )
+        dec._test_moe_reserve_sms = moe_reserve_sms
         return dec, arena
 
     dec_tp2, arena_tp2 = build(tokens=4096, world_size=2)
@@ -147,10 +158,13 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
     assert dec_tp2.half_tokens == 2048
     assert dec_tp2.shard_tokens == 1024
     # Layer 0 uses pipelined AllReduce; layers 1..47 use row-sharded DMA.
+    # Every pipelined-prefill layer (including Layer 0) must reserve SMs so
+    # cooperative dynamic MoE kernels cannot starve concurrent PCIe DMA flags.
     assert len(dec_tp2.pipelined_reductions) == 1
     assert dec_tp2.row_shard_ops[0] is None
     assert len(dec_tp2.row_shard_ops) == 48
     assert all(op is not None for op in dec_tp2.row_shard_ops[1:])
+    assert dec_tp2._test_moe_reserve_sms == [4] * 48
     assert dec_tp2._split_att_rs_1 is True
     assert all(op.rs_att_1b is not None for op in dec_tp2.row_shard_ops[1:])
     assert dec_tp2._row_shard_final_hidden_gather_0 is not None
@@ -187,11 +201,18 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
     assert dec_trace.row_shard_dma is False
     assert len(dec_trace.pipelined_reductions) == 48
 
-    # Runtime without row-shard surfaces falls back to full-half pipelined AllReduce.
+    # Runtime without row-shard surfaces falls back to full-half pipelined AllReduce
+    # and still reserves SMs on every layer for concurrent AllReduce overlap.
     dec_no_rs, _ = build(tokens=4096, world_size=2, supports_row_shard=False)
     assert dec_no_rs.pipelined_prefill is True
     assert dec_no_rs.row_shard_dma is False
     assert len(dec_no_rs.pipelined_reductions) == 48
+    assert dec_no_rs._test_moe_reserve_sms == [4] * 48
+
+    # Non-overlap builds disable pipelined_prefill and keep reserve_sms=0.
+    dec_no_ov, _ = build(tokens=4096, world_size=2, overlap=False)
+    assert dec_no_ov.pipelined_prefill is False
+    assert dec_no_ov._test_moe_reserve_sms == [0] * 48
 
     # Single-rank world_size=1 disables row-sharded DMA.
     dec_tp1, _ = build(tokens=4096, world_size=1)
