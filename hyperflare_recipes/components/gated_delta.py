@@ -751,7 +751,7 @@ class PreparedGDN:
                 module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
         else:
-            recurrence = torch.zeros((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
+            recurrence = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
                                      device=projected.device)
             q, k, v = convolved.split((self.key_heads * 128, self.key_heads * 128, self.value_heads * 128), dim=-1)
             shape, stride, dtype = self.recurrence_scratch
@@ -765,9 +765,14 @@ class PreparedGDN:
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
         encoded = None
         if self.encoding_layout:
-            encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device) if index == 0
-                            else torch.full(shape, 127, dtype=dtype, device=projected.device)
-                            for index, (shape, dtype) in enumerate(self.encoding_layout))
+            # _gated_rms_norm_mxfp8 writes every row of Values and ScaleRows, and all
+            # rows of ScaleMma when self.tokens is a multiple of the 128-row MMA tile.
+            encoded = tuple(
+                torch.empty(shape, dtype=dtype, device=projected.device)
+                if index < 2 or self.tokens % 128 == 0
+                else torch.full(shape, 127, dtype=dtype, device=projected.device)
+                for index, (shape, dtype) in enumerate(self.encoding_layout)
+            )
         gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded
