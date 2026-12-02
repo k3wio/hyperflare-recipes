@@ -89,6 +89,10 @@ def loaded_if_ready(device=None):
             return None
     if not is_sm103(target):
         return None
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return None
     try:
         if torch.cuda.is_current_stream_capturing():
             return None

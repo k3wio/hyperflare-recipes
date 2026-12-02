@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
@@ -876,6 +877,8 @@ class PreparedSpeculativeStateCommit:
     def _logprobs_requested(self, slots, live_rows) -> bool:
         if self.requested is None:
             return False
+        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            return True
         try:
             if torch.cuda.is_current_stream_capturing():
                 return True

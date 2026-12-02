@@ -190,3 +190,29 @@ def test_invalid_distribution_with_independent_framing_violation_reports_invalid
     assert state.status[1].item() == ERROR
     assert state.error_code[1].item() == INVALID_SPECULATION
     assert completion.records[0, 1, 5:7].tolist() == [ERROR, INVALID_SPECULATION]
+
+
+def test_logprobs_requested_fullgraph_compile_and_proxy_trace():
+    """Ensure _logprobs_requested never triggers Dynamo graph breaks via stream-capture checks."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    _, _, _, completion, _, commit, _ = _commit_fixture(width=4, functional=True)
+    slots = torch.tensor([1], dtype=torch.int32)
+    live_rows = torch.tensor([1], dtype=torch.int32)
+
+    completion.requested.zero_()
+    assert commit._logprobs_requested(slots, live_rows) is False
+    completion.requested[1] = 1
+    assert commit._logprobs_requested(slots, live_rows) is True
+    completion.requested.zero_()
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def compiled_probe(x, s, live):
+        return x + 1 if commit._logprobs_requested(s, live) else x
+
+    assert torch.equal(compiled_probe(torch.zeros(2), slots, live_rows), torch.ones(2))
+
+    gm = make_fx(lambda x, s, live: x + 1 if commit._logprobs_requested(s, live) else x)(
+        torch.zeros(2), slots, live_rows
+    )
+    assert torch.equal(gm(torch.zeros(2), slots, live_rows), torch.ones(2))
