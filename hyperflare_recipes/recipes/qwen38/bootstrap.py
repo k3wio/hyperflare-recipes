@@ -131,6 +131,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.shard_hyperconnections
 
     @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -267,8 +271,9 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     components = Path(__file__).parents[2] / "components"
     sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in sorted(components.glob("*.py"))})
+    kv_dtype = "float8_e4m3fn" if config is None else config.kv_cache_dtype
     value = {"checkpoint": REVISION, "headers": manifest.headers_sha256,
-             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -473,7 +478,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     try:
         with phase(progress, "Allocate model state"):
             speculative_tokens = 7 if config.mtp else 0
-            layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=shard.world_size, draft_config=draft_config)
+            layout = HybridStateLayout.build(speculative_tokens=speculative_tokens, world_size=shard.world_size,
+                                             draft_config=draft_config, kv_dtype=config.kv_cache_dtype)
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
             # Verification commits into each request's live row, so a request holds one row.
@@ -481,7 +487,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             state = HybridStatePool.allocate(state_rows + 1, device,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
-                draft_config=draft_config)
+                draft_config=draft_config, kv_dtype=config.kv_cache_dtype)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -496,7 +502,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device)
             rotary = RotaryTables.allocate(text_config, config.context, device)
-            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, 2 // shard.world_size))
+            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens,
+                                              kv_heads=max(1, 2 // shard.world_size), kv_dtype=config.kv_cache_dtype)
                      for index in (*range(3, 48, 4), *((48,) if has_mtp else ()))}
             page_bytes = sum(sum(getattr(value, name).nbytes for name in
                 ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
