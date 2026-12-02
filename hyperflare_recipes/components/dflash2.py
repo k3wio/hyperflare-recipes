@@ -88,6 +88,13 @@ class PreparedContextCapture:
     def begin(self, metadata=None):
         return torch.empty(self.shape, dtype=torch.bfloat16, device=self.device), *self._indices(metadata)
 
+    def write_selected(self, state, values, column):
+        output, indices, live = state
+        if indices is not None:
+            values = torch.where(live[:, None], values, 0)
+        output[:, column:column + values.shape[-1]].copy_(values)
+        return state
+
     def __call__(self, state, hidden, column):
         output, indices, live = state
         values = hidden if indices is None else torch.where(live[:, None], hidden[indices], 0)

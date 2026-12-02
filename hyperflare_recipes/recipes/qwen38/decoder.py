@@ -268,7 +268,8 @@ class _RowShardLayerOps:
             self.rs_mlp_0,
             self.rs_mlp_1,
         ):
-            op.functional(session=session)
+            if op is not None:
+                op.functional(session=session)
         return self
 
 
@@ -547,15 +548,26 @@ class PreparedDecoder:
             bases[2].fill_(127)
             input_encoded = mxfp8.dense_rows_from_bases(*bases)
         self.layers, self.reductions, self.pipelined_reductions, self.fused_reductions = [], [], [], []
+        last_index = len(language.layers) - 1
+        self.last_layer_cache_only = (
+            not self.sample
+            and not getattr(state, "maintain_draft_state", False)
+            and residual_output is None
+            and layer_outputs is None
+            and last_index >= 0
+            and last_index % 4 == 3
+        )
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             layer_row_shard = self.row_shard_dma and index >= 1
             layer_input_encoded = None if layer_row_shard else input_encoded
+            is_last_cache_only = self.last_layer_cache_only and index == last_index
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
                     workspace=workspaces, projection_workspace=workspaces,
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
+                    cache_only=is_last_cache_only,
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
                     qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
                     input_encoded=layer_input_encoded)
@@ -567,12 +579,6 @@ class PreparedDecoder:
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
                     partitions=getattr(state, "gdn_partitions", None),
                     input_encoded=layer_input_encoded)
-            moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
-                scratch=layer_scratch.moe, workspace=workspaces,
-                projection_workspace=workspaces, prefill=state.mode == "prefill",
-                input_encoded=layer_input_encoded,
-                router_tokens=self.shard_tokens if layer_row_shard else None,
-                reserve_sms=4 if layer_row_shard else 0)
             hc_scratch = (
                 layer_scratch.hyperconnection.rows(self.shard_tokens)
                 if layer_row_shard else layer_scratch.hyperconnection
@@ -582,10 +588,20 @@ class PreparedDecoder:
                 priming_state=hc_res, session=session, name=f"{prefix}.attn_hc",
                 runtime=runtime, coordinator=coordinator,
                 emit_mxfp8=(not layer_row_shard and getattr(attention, "accepts_input_encoded", False)))
-            mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, hc_scratch,
-                priming_state=hc_res, session=session, name=f"{prefix}.mlp_hc",
-                runtime=runtime, coordinator=coordinator,
-                emit_mxfp8=(not layer_row_shard and getattr(moe, "accepts_input_encoded", False)))
+            if is_last_cache_only:
+                mlp_hc = None
+                moe = None
+            else:
+                moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
+                    scratch=layer_scratch.moe, workspace=workspaces,
+                    projection_workspace=workspaces, prefill=state.mode == "prefill",
+                    input_encoded=layer_input_encoded,
+                    router_tokens=self.shard_tokens if layer_row_shard else None,
+                    reserve_sms=4 if layer_row_shard else 0)
+                mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, hc_scratch,
+                    priming_state=hc_res, session=session, name=f"{prefix}.mlp_hc",
+                    runtime=runtime, coordinator=coordinator,
+                    emit_mxfp8=(not layer_row_shard and getattr(moe, "accepts_input_encoded", False)))
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if layer_row_shard:
                 from hyperflare_recipes.components.collectives import (
@@ -596,80 +612,100 @@ class PreparedDecoder:
                 )
 
                 attn_hc_plans = _hc_plans(attn_hc)
-                mlp_hc_plans = _hc_plans(mlp_hc)
                 attn_plans = _attention_plans(attention, is_qsa=index % 4 == 3)
-                moe_plans = _moe_plans(moe)
-                router_plans = _non_none(moe.router_projection.plan, moe.routing.plan)
-                sh_hidden = layer_scratch.hidden[:self.shard_tokens]
                 ag_att_0 = PreparedGatherShards(hc_scratch.block_input, layer_scratch.hidden,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_gather.0")
                 ag_att_1 = PreparedGatherShards(hc_scratch.block_input, layer_scratch.hidden,
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_gather.1")
-                rs_att_0 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.0")
-                rs_att_1 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1")
-                ag_ffn_0 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_gather.0")
-                ag_ffn_1 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_gather.1")
-                rs_mlp_0 = PreparedReduceScatter(moe.output, sh_hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_scatter.0")
-                rs_mlp_1 = PreparedReduceScatter(moe.output, sh_hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_scatter.1")
-                self.row_shard_ops.append(_RowShardLayerOps(
-                    ag_att_0=ConcurrentGatherShards(ag_att_0, workspace=workspaces, session=session,
-                        parallel_plans=attn_hc_plans),
-                    ag_att_1=ConcurrentGatherShards(ag_att_1, workspace=workspaces, session=session,
-                        parallel_plans=attn_plans),
-                    rs_att_0=ConcurrentReduceScatter(rs_att_0, workspace=workspaces, session=session,
-                        parallel_plans=attn_plans),
-                    rs_att_1=ConcurrentReduceScatter(rs_att_1, workspace=workspaces, session=session,
-                        parallel_plans=mlp_hc_plans + router_plans),
-                    ag_ffn_0=ConcurrentGatherShards(ag_ffn_0, workspace=workspaces, session=session,
-                        parallel_plans=mlp_hc_plans + router_plans),
-                    ag_ffn_1=ConcurrentGatherShards(ag_ffn_1, workspace=workspaces, session=session,
-                        parallel_plans=moe_plans),
-                    rs_mlp_0=ConcurrentReduceScatter(rs_mlp_0, workspace=workspaces, session=session,
-                        parallel_plans=moe_plans),
-                    rs_mlp_1=ConcurrentReduceScatter(rs_mlp_1, workspace=workspaces, session=session,
-                        parallel_plans=mlp_hc_plans),
-                ))
+                if is_last_cache_only:
+                    self.row_shard_ops.append(_RowShardLayerOps(
+                        ag_att_0=ConcurrentGatherShards(ag_att_0, workspace=workspaces, session=session,
+                            parallel_plans=attn_hc_plans),
+                        ag_att_1=ConcurrentGatherShards(ag_att_1, workspace=workspaces, session=session,
+                            parallel_plans=attn_plans),
+                        rs_att_0=None,
+                        rs_att_1=None,
+                        ag_ffn_0=None,
+                        ag_ffn_1=None,
+                        rs_mlp_0=None,
+                        rs_mlp_1=None,
+                    ))
+                else:
+                    mlp_hc_plans = _hc_plans(mlp_hc)
+                    moe_plans = _moe_plans(moe)
+                    router_plans = _non_none(moe.router_projection.plan, moe.routing.plan)
+                    sh_hidden = layer_scratch.hidden[:self.shard_tokens]
+                    rs_att_0 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.0")
+                    rs_att_1 = PreparedReduceScatter(attention.scratch.output, sh_hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_scatter.1")
+                    ag_ffn_0 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_gather.0")
+                    ag_ffn_1 = PreparedGatherShards(ffn_pack_sh, ffn_pack_full,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_gather.1")
+                    rs_mlp_0 = PreparedReduceScatter(moe.output, sh_hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_scatter.0")
+                    rs_mlp_1 = PreparedReduceScatter(moe.output, sh_hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_scatter.1")
+                    self.row_shard_ops.append(_RowShardLayerOps(
+                        ag_att_0=ConcurrentGatherShards(ag_att_0, workspace=workspaces, session=session,
+                            parallel_plans=attn_hc_plans),
+                        ag_att_1=ConcurrentGatherShards(ag_att_1, workspace=workspaces, session=session,
+                            parallel_plans=attn_plans),
+                        rs_att_0=ConcurrentReduceScatter(rs_att_0, workspace=workspaces, session=session,
+                            parallel_plans=attn_plans),
+                        rs_att_1=ConcurrentReduceScatter(rs_att_1, workspace=workspaces, session=session,
+                            parallel_plans=mlp_hc_plans + router_plans),
+                        ag_ffn_0=ConcurrentGatherShards(ag_ffn_0, workspace=workspaces, session=session,
+                            parallel_plans=mlp_hc_plans + router_plans),
+                        ag_ffn_1=ConcurrentGatherShards(ag_ffn_1, workspace=workspaces, session=session,
+                            parallel_plans=moe_plans),
+                        rs_mlp_0=ConcurrentReduceScatter(rs_mlp_0, workspace=workspaces, session=session,
+                            parallel_plans=moe_plans),
+                        rs_mlp_1=ConcurrentReduceScatter(rs_mlp_1, workspace=workspaces, session=session,
+                            parallel_plans=mlp_hc_plans),
+                    ))
             elif self.pipelined_prefill:
-                from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce
+                if is_last_cache_only:
+                    self.pipelined_reductions.append((None, None, None, None))
+                else:
+                    from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce
 
-                att_reduce_0 = PreparedAllReduce(attention.scratch.output, layer_scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce.0")
-                att_reduce_1 = PreparedAllReduce(attention.scratch.output, layer_scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce.1")
-                mlp_reduce_0 = PreparedAllReduce(moe.output, layer_scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce.0")
-                mlp_reduce_1 = PreparedAllReduce(moe.output, layer_scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce.1")
-                attn_plans = _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)
-                moe_plans = _hc_plans(mlp_hc) + _moe_plans(moe)
-                self.pipelined_reductions.append((
-                    ConcurrentAllReduce(att_reduce_0, workspace=workspaces, session=session,
-                        parallel_plans=attn_plans),
-                    ConcurrentAllReduce(att_reduce_1, workspace=workspaces, session=session,
-                        parallel_plans=moe_plans),
-                    ConcurrentAllReduce(mlp_reduce_0, workspace=workspaces, session=session,
-                        parallel_plans=moe_plans),
-                    ConcurrentAllReduce(mlp_reduce_1, workspace=workspaces, session=session,
-                        parallel_plans=_hc_plans(mlp_hc)),
-                ))
+                    att_reduce_0 = PreparedAllReduce(attention.scratch.output, layer_scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce.0")
+                    att_reduce_1 = PreparedAllReduce(attention.scratch.output, layer_scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce.1")
+                    mlp_reduce_0 = PreparedAllReduce(moe.output, layer_scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce.0")
+                    mlp_reduce_1 = PreparedAllReduce(moe.output, layer_scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce.1")
+                    attn_plans = _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)
+                    moe_plans = _hc_plans(mlp_hc) + _moe_plans(moe)
+                    self.pipelined_reductions.append((
+                        ConcurrentAllReduce(att_reduce_0, workspace=workspaces, session=session,
+                            parallel_plans=attn_plans),
+                        ConcurrentAllReduce(att_reduce_1, workspace=workspaces, session=session,
+                            parallel_plans=moe_plans),
+                        ConcurrentAllReduce(mlp_reduce_0, workspace=workspaces, session=session,
+                            parallel_plans=moe_plans),
+                        ConcurrentAllReduce(mlp_reduce_1, workspace=workspaces, session=session,
+                            parallel_plans=_hc_plans(mlp_hc)),
+                    ))
                 if self.row_shard_dma:
                     self.row_shard_ops.append(None)
             elif runtime is not None and not self.use_fused_gr_allreduce:
-                from hyperflare_recipes.components.collectives import PreparedAllReduce
+                if is_last_cache_only:
+                    self.reductions.append((None, None))
+                else:
+                    from hyperflare_recipes.components.collectives import PreparedAllReduce
 
-                self.reductions.append((
-                    PreparedAllReduce(attention.scratch.output, scratch.hidden,
-                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce"),
-                    PreparedAllReduce(moe.output, scratch.hidden,
-                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce",
-                        has_addend=getattr(moe, "can_split_output", False)),
-                ))
+                    self.reductions.append((
+                        PreparedAllReduce(attention.scratch.output, scratch.hidden,
+                            runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce"),
+                        PreparedAllReduce(moe.output, scratch.hidden,
+                            runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce",
+                            has_addend=getattr(moe, "can_split_output", False)),
+                    ))
             if progress is not None:
                 progress(f"prepared {name} layer {index + 1}/48")
         input_encoded = None
@@ -699,6 +735,9 @@ class PreparedDecoder:
             self.final_mixer = None
         if self.use_fused_gr_allreduce:
             for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
+                if mlp_hc is None:
+                    self.fused_reductions.append((None, None))
+                    continue
                 layer_steering = None if self.steering is None else self.steering.layers.get(index)
                 has_layer_steering = layer_steering is not None and layer_steering.strength > 0.0
                 attn_fused = PreparedFusedGrAllReduceCombineNorm(
@@ -737,6 +776,8 @@ class PreparedDecoder:
                 self.fused_reductions.append((attn_fused, mlp_fused))
         else:
             for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
+                if mlp_hc is None:
+                    continue
                 priming_res = (
                     layer_scratch.residual[:self.shard_tokens]
                     if (self.row_shard_dma and index >= 1) else layer_scratch.residual
@@ -764,12 +805,13 @@ class PreparedDecoder:
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.ctx_gather.0")
             self._row_shard_ctx_gather_1 = PreparedGatherShards(sh_hidden, layer_scratch.hidden,
                 runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.ctx_gather.1")
-            self._row_shard_final_res_gather_0 = PreparedChunkedGatherShards(
-                layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
-                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.0")
-            self._row_shard_final_res_gather_1 = PreparedChunkedGatherShards(
-                layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
-                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.1")
+            if not self.last_layer_cache_only:
+                self._row_shard_final_res_gather_0 = PreparedChunkedGatherShards(
+                    layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
+                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.0")
+                self._row_shard_final_res_gather_1 = PreparedChunkedGatherShards(
+                    layer_scratch.residual[:self.shard_tokens], layer_scratch.residual,
+                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.final_res_gather.1")
             if self.sample:
                 self._row_shard_final_hidden_gather_0 = PreparedGatherShards(
                     sh_hidden, layer_scratch.hidden,
@@ -781,14 +823,15 @@ class PreparedDecoder:
             for index in range(1, len(self.layers)):
                 attn_hc, _, mlp_hc, _ = self.layers[index]
                 ops = self.row_shard_ops[index]
-                attn_cn = attn_hc.plans["combine_norm"]
-                workspaces.register_parallel(ops.rs_att_1.reduce.plan, attn_cn)
-                workspaces.register_parallel(ops.ag_ffn_0.gather.plan, attn_cn)
-                if "combine_norm" in mlp_hc.plans:
-                    workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
-                if index == len(self.layers) - 1 and self.final_mixer is not None:
-                    for plan in _hc_plans(self.final_mixer):
-                        workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, plan)
+                if mlp_hc is not None:
+                    attn_cn = attn_hc.plans["combine_norm"]
+                    workspaces.register_parallel(ops.rs_att_1.reduce.plan, attn_cn)
+                    workspaces.register_parallel(ops.ag_ffn_0.gather.plan, attn_cn)
+                    if "combine_norm" in mlp_hc.plans:
+                        workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                    if index == len(self.layers) - 1 and self.final_mixer is not None:
+                        for plan in _hc_plans(self.final_mixer):
+                            workspaces.register_parallel(ops.rs_mlp_1.reduce.plan, plan)
                 if index >= 2:
                     prev_ops = self.row_shard_ops[index - 1]
                     prev_mlp_cn = self.layers[index - 1][2].plans["combine_norm"]
@@ -798,15 +841,17 @@ class PreparedDecoder:
         elif self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
-                attn_cn = attn_hc.plans["combine_norm"]
-                workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
-                if index > 0 and "combine_norm" in mlp_hc.plans:
-                    workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                if mlp_hc is not None:
+                    attn_cn = attn_hc.plans["combine_norm"]
+                    workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
+                    workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                    if index > 0 and "combine_norm" in mlp_hc.plans:
+                        workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][3]
                     prev_mlp_cn = self.layers[index - 1][2].plans["combine_norm"]
-                    workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_cn)
+                    if cr_att_0 is not None:
+                        workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_cn)
                     for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
                         workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
         if self.sample:
@@ -855,12 +900,25 @@ class PreparedDecoder:
     def capture_context(self, metadata, draft_config, *, compact_prefill=False):
         from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 
+        if getattr(self, "last_layer_cache_only", False) and (len(self.layers) - 1) in draft_config.target_layers:
+            raise ValueError("cache-only final layer cannot be a draft context tap")
         self.context_layers = draft_config.target_layers
         self.context_capture = PreparedContextCapture(metadata,
             2560 * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)
         self.auxiliary = torch.empty(self.context_capture.shape, dtype=torch.bfloat16,
                                      device=self.context_capture.device)
+
+    def _capture_context_layer(self, capture, layer_index: int, residual: torch.Tensor) -> None:
+        column = self.context_layers.index(layer_index) * 2560
+        if hasattr(self.context_capture, "write_selected"):
+            _, indices, _ = capture
+            selected = residual if indices is None else residual[indices]
+            features = selected.view(-1, 4, 2560).mean(dim=1)
+            self.context_capture.write_selected(capture, features, column)
+        else:
+            features = residual.view(-1, 4, 2560).mean(dim=1)
+            self.context_capture(capture, features, column)
 
     def functional(self, *, session):
         if getattr(self, "_functional_requested", False):
@@ -873,17 +931,22 @@ class PreparedDecoder:
                 attention.functional(session=session, dynamic_metadata=True)
             else:
                 attention.functional(session=session)
-            mlp_hc.functional(session=session)
-            moe.functional(session=session)
+            if mlp_hc is not None:
+                mlp_hc.functional(session=session)
+            if moe is not None:
+                moe.functional(session=session)
         for pair in self.reductions:
             for reduction in pair:
-                reduction.functional(session=session)
+                if reduction is not None:
+                    reduction.functional(session=session)
         for group in self.pipelined_reductions:
             for reduction in group:
-                reduction.functional(session=session)
+                if reduction is not None:
+                    reduction.functional(session=session)
         for pair in self.fused_reductions:
             for reduction in pair:
-                reduction.functional(session=session)
+                if reduction is not None:
+                    reduction.functional(session=session)
         for ops in self.row_shard_ops:
             if ops is not None:
                 ops.functional(session=session)
@@ -948,6 +1011,23 @@ class PreparedDecoder:
                     prev_feat_a = res_a.view(-1, 4, 2560).mean(dim=1)
             mixed_a, attn_inj_a, attn_av_a, attn_as_a = attn_hc.mix_runtime_mxfp8(res_a, norm_a)
             attn_enc_a = None if attn_av_a is None else make_mxfp8_encoded_bases(attn_av_a, attn_as_a)
+            if mlp_hc is None:
+                attention(mixed_a, qsa_a, input_encoded_bases=attn_enc_a)
+                if pending_prev is not None:
+                    prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
+                    if (index - 1) in self.context_layers:
+                        prev_feat_b = res_b.view(-1, 4, 2560).mean(dim=1)
+                        self.context_capture(
+                            capture,
+                            torch.cat((prev_feat_a, prev_feat_b), dim=0),
+                            self.context_layers.index(index - 1) * 2560,
+                        )
+                    pending_prev = None
+                mixed_b, _, attn_av_b, attn_as_b = attn_hc.mix_runtime_mxfp8(res_b, norm_b)
+                attn_enc_b = None if attn_av_b is None else make_mxfp8_encoded_bases(attn_av_b, attn_as_b)
+                attention(mixed_b, qsa_b, input_encoded_bases=attn_enc_b)
+                return residual, None
             if not is_qsa:
                 out_a = attention(mixed_a, metadata=gdn_a, input_encoded_bases=attn_enc_a)
                 if pending_prev is not None:
@@ -1026,8 +1106,7 @@ class PreparedDecoder:
                 if self.layer_outputs is not None:
                     self.layer_outputs[0].copy_(residual)
                 if 0 in self.context_layers:
-                    features = residual.view(-1, 4, 2560).mean(dim=1)
-                    self.context_capture(capture, features, self.context_layers.index(0) * 2560)
+                    self._capture_context_layer(capture, 0, residual)
             elif index < last_layer:
                 pending_prev = (cr_mlp_1, mlp_hc, p_mlp_b, res_a, mlp_a, mlp_inj_a, res_b, mlp_inj_b)
             else:
@@ -1046,8 +1125,7 @@ class PreparedDecoder:
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
-                    features = residual.view(-1, 4, 2560).mean(dim=1)
-                    self.context_capture(capture, features, self.context_layers.index(index) * 2560)
+                    self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
     def _run_row_shard_dma(self, runtime, residual, capture, *, steering=None, token_scale=None):
@@ -1092,8 +1170,7 @@ class PreparedDecoder:
         res_b = mlp_hc.combine_runtime(res_b, mlp_b, mlp_inj_b)
         residual = torch.cat((res_a, res_b), dim=0)
         if 0 in self.context_layers:
-            features = residual.view(-1, 4, 2560).mean(dim=1)
-            self.context_capture(capture, features, self.context_layers.index(0) * 2560)
+            self._capture_context_layer(capture, 0, residual)
         if hasattr(self.ple, "add_to_residual"):
             residual, _ = self.ple.add_to_residual(residual, runtime.ple, getattr(runtime, "ple_partitions", None))
         else:
@@ -1128,6 +1205,12 @@ class PreparedDecoder:
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
             layer_steering = None if steering is None else steering.layers.get(index)
+
+            if mlp_hc is None:
+                attention(mixed_a_full, qsa_a)
+                mixed_b_full = ops.ag_att_1.finish(p_ag_att_b, attention.state.compressed_k_cache)
+                attention(mixed_b_full, qsa_b)
+                return residual, None
 
             if not is_qsa:
                 out_a = attention(mixed_a_full, metadata=gdn_a)
@@ -1297,6 +1380,8 @@ class PreparedDecoder:
                                       input_encoded_bases=attn_enc)
                 else:
                     block = attention(mixed, runtime.qsa, input_encoded_bases=attn_enc)
+                if mlp_hc is None:
+                    break
                 if fused_reductions:
                     attn_fused = fused_reductions[index][0]
                     residual, normalized = attn_fused(
@@ -1363,8 +1448,7 @@ class PreparedDecoder:
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
-                    features = residual.view(-1, 4, 2560).mean(dim=1)
-                    self.context_capture(capture, features, self.context_layers.index(index) * 2560)
+                    self._capture_context_layer(capture, index, residual)
         if not self.sample:
             self.state.finish_runtime(runtime, None, residual)
             if self.completion_recorder is not None:
