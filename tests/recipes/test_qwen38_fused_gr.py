@@ -106,6 +106,94 @@ def test_prepared_hyperconnection_gate_emit_mxfp8_lifecycle(monkeypatch):
         plain_gate.call_mxfp8(source, normalized)
 
 
+def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
+    """SM120 Triton HC gate activates only for BF16 non-MXFP8 M=1 (with projected_down) and M>=64."""
+    from hyperflare_recipes.components import hyperconnection_gate as gate_mod
+
+    declared = []
+    warmed = []
+    monkeypatch.setattr(gate_mod, "declare", lambda _session, reqs: declared.extend(reqs))
+    monkeypatch.setattr(gate_mod, "warmup_triton", lambda fn, args, grid, **kw: warmed.append((fn, grid, kw)))
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16, dev_type="cuda"):
+            self.shape = shape
+            self.dtype = dtype
+            self.device = SimpleNamespace(type=dev_type)
+
+        def __getitem__(self, item):
+            return self
+
+        def contiguous(self):
+            return self
+
+    rank, hidden, streams = 320, 2560, 4
+    weight = _FakeCudaTensor((streams * hidden, rank))
+
+    def _make(rows, *, emit_mxfp8=False, projected_down=None, capability=(12, 0)):
+        declared.clear()
+        warmed.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+        src = _FakeCudaTensor((rows, rank))
+        norm = _FakeCudaTensor((rows, streams * hidden))
+        out = _FakeCudaTensor((rows, hidden))
+        ws = _FakeCudaTensor((rows, streams * hidden))
+        if emit_mxfp8:
+            src = torch.zeros((rows, rank), dtype=torch.bfloat16)
+            norm = torch.zeros((rows, streams * hidden), dtype=torch.bfloat16)
+            out = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+            ws = torch.zeros((rows, streams * hidden), dtype=torch.bfloat16)
+            w = torch.zeros((streams * hidden, rank), dtype=torch.bfloat16)
+        else:
+            w = weight
+        return PreparedHyperconnectionGate(
+            src, w, norm, out, ws, session=SimpleNamespace(), name="hc.gate",
+            emit_mxfp8=emit_mxfp8, projected_down=projected_down,
+        )
+
+    # 1. SM120 M=1 with projected_down -> triton_m1_gemv, fuses_scaled_silu=True, no b12x plan
+    g_m1 = _make(1, projected_down=_FakeCudaTensor((1, rank)))
+    assert g_m1.implementation == "triton_m1_gemv"
+    assert g_m1.fuses_scaled_silu is True
+    assert g_m1.plan is None
+    assert len(warmed) == 1 and warmed[0][1] == (hidden // 4,)
+    assert len(declared) == 0
+
+    # 2. SM120 M=1024 -> triton_bptr_4acc, fuses_scaled_silu=False, no b12x plan
+    g_1024 = _make(1024)
+    assert g_1024.implementation == "triton_bptr_4acc"
+    assert g_1024.fuses_scaled_silu is False
+    assert g_1024.plan is None
+    assert len(warmed) == 1 and warmed[0][2]["EVICT_NORM"] is False
+
+    # 3. SM120 M=4096 -> triton_bptr_4acc with EVICT_NORM=True
+    g_4096 = _make(4096)
+    assert g_4096.implementation == "triton_bptr_4acc"
+    assert warmed[0][2]["EVICT_NORM"] is True
+
+    # 4. emit_mxfp8=True stays on b12x (Phase 1 pre-quant path preserved)
+    g_mx = _make(64, emit_mxfp8=True)
+    assert g_mx.implementation == "b12x"
+    assert g_mx.fuses_scaled_silu is False
+    assert g_mx.plan is not None
+    assert len(declared) == 1 and len(warmed) == 0
+
+    # 5. Non-SM120 (e.g. SM103) stays on b12x
+    src_cpu = torch.zeros((1024, rank), dtype=torch.bfloat16)
+    w_cpu = torch.zeros((streams * hidden, rank), dtype=torch.bfloat16)
+    norm_cpu = torch.zeros((1024, streams * hidden), dtype=torch.bfloat16)
+    out_cpu = torch.zeros((1024, hidden), dtype=torch.bfloat16)
+    ws_cpu = torch.zeros((1024, streams * hidden), dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    declared.clear()
+    warmed.clear()
+    g_sm103 = PreparedHyperconnectionGate(
+        src_cpu, w_cpu, norm_cpu, out_cpu, ws_cpu, session=SimpleNamespace(), name="hc.gate",
+    )
+    assert g_sm103.implementation == "b12x"
+    assert g_sm103.plan is not None and len(warmed) == 0
+
+
 def test_qwen_moe_split_output_matches_combined_and_guards_reduces_into_shared():
     torch.manual_seed(0)
     tokens, hidden = 8, 2560

@@ -7,6 +7,8 @@
 from functools import partial
 
 import torch
+import triton
+import triton.language as tl
 from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparedCall
@@ -15,12 +17,189 @@ from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
 from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGateInputs
+from ignition.preparation.triton import warmup_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
+
+
+@triton.autotune(
+    configs=[triton.Config({}, num_warps=4, num_stages=2)],
+    key=[],
+)
+@triton.jit
+def _hc_gate_m1_gemv(
+    PROJ,
+    WEIGHT,
+    NORM,
+    OUT,
+    H: tl.constexpr,
+    BH: tl.constexpr,
+):
+    """Fused M=1 scaled-SiLU + 4-stream HC gate GEMV + stream mean for rank=320."""
+    h_idx = tl.program_id(0) * BH + tl.arange(0, BH)
+    k256 = tl.arange(0, 256)
+    k64 = tl.arange(0, 64)
+
+    r0 = tl.load(PROJ + k256).to(tl.float32)
+    s0 = (r0 * 0.25).to(tl.bfloat16).to(tl.float32)
+    x0 = (s0 * tl.sigmoid(s0)).to(tl.bfloat16).to(tl.float32)
+
+    r1 = tl.load(PROJ + 256 + k64).to(tl.float32)
+    s1 = (r1 * 0.25).to(tl.bfloat16).to(tl.float32)
+    x1 = (s1 * tl.sigmoid(s1)).to(tl.bfloat16).to(tl.float32)
+
+    total = tl.zeros((BH,), dtype=tl.float32)
+    for stream in tl.static_range(4):
+        row_w = (stream * H + h_idx).to(tl.int64)
+        w0 = tl.load(
+            WEIGHT + row_w[:, None] * 320 + k256[None, :], cache_modifier=".cs"
+        ).to(tl.float32)
+        w1 = tl.load(
+            WEIGHT + row_w[:, None] * 320 + 256 + k64[None, :], cache_modifier=".cs"
+        ).to(tl.float32)
+        dot = tl.sum(w0 * x0[None, :], axis=1) + tl.sum(w1 * x1[None, :], axis=1)
+        logit = dot.to(tl.bfloat16).to(tl.float32)
+        gate = tl.sigmoid(logit).to(tl.bfloat16)
+        norm_val = tl.load(NORM + row_w)
+        prod = (gate.to(tl.float32) * norm_val.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+        total += prod
+
+    tl.store(OUT + h_idx, (total * 0.25).to(tl.bfloat16))
+
+
+@triton.autotune(
+    configs=[triton.Config({}, num_warps=4, num_stages=3)],
+    key=[],
+)
+@triton.jit(do_not_specialize=["ROWS"])
+def _hc_gate_bptr_4acc(
+    X,
+    WEIGHT,
+    NORM,
+    OUT,
+    ROWS,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    BM: tl.constexpr,
+    BH: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    EVICT_NORM: tl.constexpr,
+):
+    """4-stream HC gate matmul with contiguous 2D block pointers and 4 FP32 accumulators."""
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(ROWS, BM)
+    num_pid_h = tl.cdiv(H, BH)
+    num_pid_in_group = GROUP_M * num_pid_h
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_h = (pid % num_pid_in_group) // group_size_m
+
+    x_ptr = tl.make_block_ptr(
+        base=X,
+        shape=(ROWS, R),
+        strides=(R, 1),
+        offsets=(pid_m * BM, 0),
+        block_shape=(BM, BK),
+        order=(1, 0),
+    )
+    w0_ptr = tl.make_block_ptr(
+        base=WEIGHT,
+        shape=(R, H),
+        strides=(1, R),
+        offsets=(0, pid_h * BH),
+        block_shape=(BK, BH),
+        order=(0, 1),
+    )
+    w1_ptr = tl.make_block_ptr(
+        base=WEIGHT + H * R,
+        shape=(R, H),
+        strides=(1, R),
+        offsets=(0, pid_h * BH),
+        block_shape=(BK, BH),
+        order=(0, 1),
+    )
+    w2_ptr = tl.make_block_ptr(
+        base=WEIGHT + 2 * H * R,
+        shape=(R, H),
+        strides=(1, R),
+        offsets=(0, pid_h * BH),
+        block_shape=(BK, BH),
+        order=(0, 1),
+    )
+    w3_ptr = tl.make_block_ptr(
+        base=WEIGHT + 3 * H * R,
+        shape=(R, H),
+        strides=(1, R),
+        offsets=(0, pid_h * BH),
+        block_shape=(BK, BH),
+        order=(0, 1),
+    )
+
+    acc0 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc1 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc2 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc3 = tl.zeros((BM, BH), dtype=tl.float32)
+    for _ in range(0, R, BK):
+        x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
+        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
+        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
+        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
+        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
+        x_ptr = tl.advance(x_ptr, (0, BK))
+        w0_ptr = tl.advance(w0_ptr, (BK, 0))
+        w1_ptr = tl.advance(w1_ptr, (BK, 0))
+        w2_ptr = tl.advance(w2_ptr, (BK, 0))
+        w3_ptr = tl.advance(w3_ptr, (BK, 0))
+
+    m = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
+    h = (pid_h * BH + tl.arange(0, BH)).to(tl.int64)
+    row_mask = m[:, None] < ROWS
+    norm_base = NORM + m[:, None] * (4 * H)
+
+    g0 = tl.sigmoid(acc0.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    v0 = tl.load(
+        norm_base + h[None, :],
+        mask=row_mask,
+        other=0,
+        eviction_policy="evict_first" if EVICT_NORM else "",
+    )
+    total = (g0.to(tl.float32) * v0.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+    g1 = tl.sigmoid(acc1.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    v1 = tl.load(
+        norm_base + (H + h)[None, :],
+        mask=row_mask,
+        other=0,
+        eviction_policy="evict_first" if EVICT_NORM else "",
+    )
+    total += (g1.to(tl.float32) * v1.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+    g2 = tl.sigmoid(acc2.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    v2 = tl.load(
+        norm_base + (2 * H + h)[None, :],
+        mask=row_mask,
+        other=0,
+        eviction_policy="evict_first" if EVICT_NORM else "",
+    )
+    total += (g2.to(tl.float32) * v2.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+    g3 = tl.sigmoid(acc3.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    v3 = tl.load(
+        norm_base + (3 * H + h)[None, :],
+        mask=row_mask,
+        other=0,
+        eviction_policy="evict_first" if EVICT_NORM else "",
+    )
+    total += (g3.to(tl.float32) * v3.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+    tl.store(OUT + m[:, None] * H + h[None, :], (total * 0.25).to(tl.bfloat16), mask=row_mask)
 
 
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
-                 emit_mxfp8: bool = False):
+                 emit_mxfp8: bool = False, projected_down=None):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
@@ -29,6 +208,63 @@ class PreparedHyperconnectionGate:
         self.emit_mxfp8 = bool(emit_mxfp8)
         if self.emit_mxfp8 and hidden % 32 != 0:
             raise ValueError("MXFP8 hyperconnection gate emission requires hidden % 32 == 0")
+        self.weight, self.output, self.workspace = weight, output, workspace
+        self._hidden, self._rank = int(hidden), int(rank)
+        self.fuses_scaled_silu = False
+        self._triton_mode = None
+        self.implementation = "b12x"
+        self.a_values = None
+        self.a_scales = None
+
+        is_sm120 = (
+            source.device.type == "cuda"
+            and torch.cuda.get_device_capability(source.device) == (12, 0)
+        )
+        triton_eligible = (
+            is_sm120
+            and not self.emit_mxfp8
+            and streams == 4
+            and source.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and normalized.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+        )
+        if triton_eligible and rows == 1 and rank == 320 and hidden % 4 == 0 and projected_down is not None:
+            self._triton_mode = "m1_gemv"
+            self.fuses_scaled_silu = True
+            self.implementation = "triton_m1_gemv"
+            self.plan = None
+            warmup_triton(
+                _hc_gate_m1_gemv.fn,
+                (projected_down[:, :rank].contiguous(), weight, normalized, output),
+                (hidden // 4,),
+                H=hidden,
+                BH=4,
+                num_warps=4,
+                num_stages=2,
+            )
+            return
+        if triton_eligible and rows >= 64 and hidden % 32 == 0 and rank % 32 == 0:
+            self._triton_mode = "bptr_4acc"
+            self.implementation = "triton_bptr_4acc"
+            self.plan = None
+            grid = (triton.cdiv(rows, 64) * triton.cdiv(hidden, 32),)
+            warmup_triton(
+                _hc_gate_bptr_4acc.fn,
+                (source, weight, normalized, output, rows),
+                grid,
+                H=hidden,
+                R=rank,
+                BM=64,
+                BH=32,
+                BK=32,
+                GROUP_M=8,
+                EVICT_NORM=(rows >= 4096),
+                num_warps=4,
+                num_stages=3,
+            )
+            return
+
         invocation = FrozenMapping({"emit_mxfp8": True}) if self.emit_mxfp8 else FrozenMapping()
         self.plan = hyperconnection_gate.plan(
             hyperconnection_gate.Query(
@@ -36,7 +272,6 @@ class PreparedHyperconnectionGate:
             ),
             invocation=invocation,
         )
-        self.weight, self.output, self.workspace = weight, output, workspace
         self.a_values = (
             torch.zeros((rows, hidden), dtype=torch.float8_e4m3fn, device=source.device)
             if self.emit_mxfp8 else None
@@ -82,6 +317,20 @@ class PreparedHyperconnectionGate:
 
     def __call__(self, source, normalized):
         output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
+        if self._triton_mode == "m1_gemv":
+            torch.library.wrap_triton(_hc_gate_m1_gemv)[(self._hidden // 4,)](
+                source.contiguous(), self.weight, normalized, output, H=self._hidden, BH=4,
+            )
+            return output
+        if self._triton_mode == "bptr_4acc":
+            rows = int(source.shape[0])
+            grid = (triton.cdiv(rows, 64) * triton.cdiv(self._hidden, 32),)
+            torch.library.wrap_triton(_hc_gate_bptr_4acc)[grid](
+                source.contiguous(), self.weight, normalized, output, rows,
+                H=self._hidden, R=self._rank, BM=64, BH=32, BK=32, GROUP_M=8,
+                EVICT_NORM=(rows >= 4096),
+            )
+            return output
         workspace = torch.empty(self.workspace_shape, dtype=normalized.dtype, device=normalized.device)
         return hyperconnection_gate.run(source, self.weight, normalized, out=output,
                                        workspace=workspace, plan=self.plan)
