@@ -171,31 +171,39 @@ class PreparedQwenMoe:
 
     def __init__(self, source, weights: QwenMoeWeights, *, session: PreparationSession, name: str,
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
-                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False):
+                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False,
+                 router_tokens: int | None = None, reserve_sms: int = 0):
         if (weights.experts.num_experts, weights.experts.hidden_size) != (512, 2560):
             raise ValueError("Qwen MoE requires all 512 experts with hidden size 2560")
         if tuple(weights.router.shape) != (512, 2560):
             raise ValueError("Qwen router weight must have geometry [512, 2560]")
         if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
             raise ValueError("Qwen MoE source must be BF16 [tokens, 2560]")
+        if router_tokens is not None and (type(router_tokens) is not int or not 0 < router_tokens <= source.shape[0]):
+            raise ValueError("router_tokens must be a positive integer within MoE token capacity")
         self.source = source
+        self.router_tokens = source.shape[0] if router_tokens is None else router_tokens
         scratch = QwenMoeScratch.allocate(source.shape[0], source.device, intermediate=weights.experts.intermediate_size) if scratch is None else scratch.rows(source.shape[0])
         for tensor, width in ((scratch.router_logits, 512), (scratch.routed_output, 2560), (scratch.output, 2560)):
             if tensor.shape != (source.shape[0], width) or tensor.dtype != torch.bfloat16 or tensor.device != source.device or not tensor.is_contiguous():
                 raise ValueError("MoE scratch geometry, BF16 dtype and device must match source")
         self.scratch = scratch
-        self.router_logits, self.router = scratch.router_logits, scratch.router
+        router_source = source[:self.router_tokens]
+        self.router_logits = scratch.router_logits[:self.router_tokens]
+        self.router = scratch.router.rows(self.router_tokens)
         self.routed_output, self.output = scratch.routed_output, scratch.output
-        self.router_projection = UnquantizedProjection(source, weights.router, self.router_logits,
+        self.router_projection = UnquantizedProjection(router_source, weights.router, self.router_logits,
             session=session, name=f"{name}.router")
         self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace)
-        self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
-            self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
-            router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill)
+        self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids,
+            scratch.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
+            router_plan=self.routing.plan if self.router_tokens == source.shape[0] else None,
+            a4_prefill=prefill and weights.experts_a4_prefill, reserve_sms=reserve_sms)
         self.concurrent_shared = None
-        if (source.shape[0] <= 256 and isinstance(workspace, ScratchArena) and workspace is projection_workspace
+        if (source.shape[0] <= 256 and self.router_tokens == source.shape[0]
+                and isinstance(workspace, ScratchArena) and workspace is projection_workspace
                 and workspace.overlap):
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),
@@ -219,25 +227,35 @@ class PreparedQwenMoe:
         self.routed_output = self.output = None
         return self
 
-    def _functional(self, source):
-        if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
-        else:
-            pending = self.concurrent_shared.start(source)
-        logits = self.router_projection(source)
-        routes = self.routing(logits)
+    def route_shard_runtime(self, source: torch.Tensor):
+        """Project and select top-k routes for a row-sharded or full token slice."""
+        return self.routing(self.router_projection(source))
+
+    def run_gathered_runtime(self, source: torch.Tensor, route_ids: torch.Tensor,
+                             route_weights: torch.Tensor) -> torch.Tensor:
+        """Execute shared and routed experts using precomputed top-k routes."""
+        projected, gate = self.shared.project_runtime(source)
         if getattr(self.experts, "reduces_into_shared", False):
-            staged = self.experts.stage_rows(source, routes.ids, routes.weights)
-            if self.concurrent_shared is not None:
-                projected = self.concurrent_shared.finish(pending, staged.rows)
-                gate = pending.gate
+            staged = self.experts.stage_rows(source, route_ids, route_weights)
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights)
-        if self.concurrent_shared is not None:
-            projected = self.concurrent_shared.finish(pending, routed)
-            gate = pending.gate
+        routed = self.experts(source, route_ids, route_weights)
         return self.shared.finish_runtime(projected, gate, routed)
+
+    def _functional(self, source):
+        if self.concurrent_shared is None:
+            routes = self.route_shard_runtime(source)
+            return self.run_gathered_runtime(source, routes.ids, routes.weights)
+        pending = self.concurrent_shared.start(source)
+        routes = self.route_shard_runtime(source)
+        if getattr(self.experts, "reduces_into_shared", False):
+            staged = self.experts.stage_rows(source, routes.ids, routes.weights)
+            projected = self.concurrent_shared.finish(pending, staged.rows)
+            shared = self.shared.finish_runtime(projected, pending.gate)
+            return self.experts.reduce(shared, staged=staged)
+        routed = self.experts(source, routes.ids, routes.weights)
+        projected = self.concurrent_shared.finish(pending, routed)
+        return self.shared.finish_runtime(projected, pending.gate, routed)
 
     def __call__(self, source: torch.Tensor) -> torch.Tensor:
         return self._functional(source)
