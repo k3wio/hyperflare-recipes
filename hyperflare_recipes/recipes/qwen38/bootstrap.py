@@ -135,6 +135,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.kv_cache_dtype
 
     @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -183,6 +187,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
         if self.shard_hyperconnections and len(self.devices or (self.device,)) < 2:
             raise ValueError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None and self.shard_hyperconnections:
+            raise ValueError("--steering-sidecar cannot accompany --shard-hyperconnections")
         request_capacity(self.max_active)
         for name in ("device", "context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
@@ -265,7 +271,7 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
 
 
-def _identity(manifest, world_size=1, *, config=None, draft_config=None):
+def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
     components = Path(__file__).parents[2] / "components"
@@ -274,6 +280,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     kv_dtype = "float8_e4m3fn" if config is None else config.kv_cache_dtype
     value = {"checkpoint": REVISION, "headers": manifest.headers_sha256,
              "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
+    if steering_sha256 is not None:
+        value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -356,7 +364,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         transient.enter_context(core_storage.transient())
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
-        force_moe_decode_a16=config.force_moe_decode_a16)
+        force_moe_decode_a16=config.force_moe_decode_a16,
+        steering_sidecar=config.steering_sidecar)
+    has_steering = getattr(weights, "steering", None) is not None
+    steering_hex = weights.steering.sha256.hex() if has_steering else None
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -471,7 +482,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
+                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {})},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
@@ -494,7 +506,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             )
             requests = DeviceRequestState.allocate(device, capacity=slots)
             sampling_workspace = None
-            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots)
+            inputs = DecoderInputs.allocate(device, context=config.context, tokens=config.token_capacity, capacity=slots, steering=has_steering)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=320 // shard.world_size if config.shard_hyperconnections else 320)
@@ -721,7 +733,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             qsa_states=tuple(value for index, value in cache.items() if index < 48), capacity=capacity,
                             speculation=speculation if enabled else None)
                         maintenance.prepare()
-                        fields = state_fields + (forward_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
+                        snapshot_fields = tuple(f for f in forward_fields if f != "steering_scales")
+                        fields = state_fields + (snapshot_fields if mode == "snapshot" else ("request_state_rows", *admission_fields))
                         if mode == "restore":
                             fields += ("page_tables", *(("draft_page_tables",) if enabled and has_mtp else ()))
                         add(f"{mode}{capacity}" + suffix, maintenance, mode, capacity, 1, fields, enabled=enabled)
@@ -825,12 +838,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             for layer, value in (final_cache or cache).items()
             for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
         buffers["request_pending_token"] = requests.pending_token
-        server_config = {"model_id": MODEL_ID, "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
+        server_config = {"model_id": MODEL_ID, "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config, steering_sha256=steering_hex),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
             "frontend": prepare_frontend(manifest.snapshot, eos_token_ids=[248046, 248044], image_profile="qwen"),
             "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
-            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
+            "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions, steering=has_steering),
             "assets": {name: {"path": str((manifest.snapshot / filename).resolve()), "sha256": digest}
                        for name, (filename, digest) in hashes.items()}}
         server_config["assets"]["chat_template"] = annotated_template_asset(

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import triton
@@ -77,9 +77,10 @@ class DecoderInputs:
     vision_token_indices: torch.Tensor
     prefill_row: torch.Tensor
     vision_feature_slot: torch.Tensor
+    steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4):
+    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4, steering: bool = False):
         if capacity not in BATCH_CAPACITIES:
             raise ValueError("decoder request capacity must be a power of two through 64")
         if (type(context) is not int or type(tokens) is not int
@@ -97,10 +98,15 @@ class DecoderInputs:
             torch.full((tokens,), -1, dtype=torch.int32, device=device),
             torch.full((1,), -1, dtype=torch.int32, device=device),
             torch.full((1,), -1, dtype=torch.int32, device=device),
+            steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
         )
 
     def buffers(self):
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if getattr(self, name) is not None
+        }
 
 
 @triton.jit

@@ -25,6 +25,7 @@ class MixedRuntime:
     gdn_partitions: object
     ple_partitions: object
     injection_errors: object = None
+    inputs: object = None
 
 
 def role_inputs(inputs, tokens):
@@ -281,7 +282,7 @@ class PreparedMixedState:
                      FunctionalStatePartition("decode", decode_metadata, m.decode_indices, m.decode_valid))
             return FunctionalStatePartitions(parts, m.is_prompt, m.prompt_source, m.decode_source)
         return MixedRuntime(gdn, qsa, ple, m, p, d,
-            partitions(p.gdn, d.gdn), partitions(p.ple, d.ple))
+            partitions(p.gdn, d.gdn), partitions(p.ple, d.ple), inputs=self.inputs)
 
     def finish_runtime(self, runtime, hidden, residual):
         prompt, decode = runtime.gdn_partitions.parts

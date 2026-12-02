@@ -103,6 +103,16 @@ class Qwen38Parameters(RecipeParameters):
         help="main QSA KV cache storage format; nvfp4 packs block-16 E2M1 values with E4M3 scales on SM120/121 while keeping BF16 compressed selector keys",
         status_label=lambda v: "NVFP4 QSA KV cache" if v == "nvfp4" else None,
     )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -126,6 +136,12 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+            if self.shard_hyperconnections:
+                raise UsageError("--steering-sidecar cannot accompany --shard-hyperconnections")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None

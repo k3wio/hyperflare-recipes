@@ -24,8 +24,10 @@ from .hyperconnection import (
     make_mxfp8_encoded_bases,
     packed_down_projection,
 )
+from hyperflare_recipes.components.steering import gather_token_steering_scale
 from .model import create_model_tree
 from .moe import QwenMoeWeights
+from .steering import SteeringSidecar, steer_attention
 from .vision import VisionWeights
 from .weights import QwenWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
@@ -74,12 +76,14 @@ class ModelWeights:
     vision: VisionWeights
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
+    steering: SteeringSidecar | None = None
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False) -> ModelWeights:
+             shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             steering_sidecar: str | None = None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -163,8 +167,14 @@ class ModelWeights:
                  "norm_query.weight", "norm_conv.weight")))
             vision = VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
+        hidden_size = int(tree.config.text_config.hidden_size)
+        steering = None if steering_sidecar is None else SteeringSidecar.load(
+            steering_sidecar, device, hidden_size=hidden_size
+        )
+        if steering is not None and len(layers) <= max(steering.layers):
+            raise ValueError("steering sidecar names a layer outside the Qwen3.8 decoder")
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard)
+                   allocated_tensor_bytes(device) - before, shard, steering)
 
 
 @dataclass(frozen=True)
@@ -504,7 +514,7 @@ class PreparedDecoder:
             layer_gdn_meta = state.gdn
             layer_qsa_meta = state.qsa
         source = layer_scratch.hyperconnection.block_input
-        self.steering = steering
+        self.steering = getattr(weights, "steering", None) if steering is None else steering
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
         self.use_fused_gr_allreduce = (
@@ -686,7 +696,8 @@ class PreparedDecoder:
             self.final_mixer = None
         if self.use_fused_gr_allreduce:
             for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
-                layer_steering = None if steering is None else steering.layers.get(index)
+                layer_steering = None if self.steering is None else self.steering.layers.get(index)
+                has_layer_steering = layer_steering is not None and layer_steering.strength > 0.0
                 attn_fused = PreparedFusedGrAllReduceCombineNorm(
                     layer_scratch.residual,
                     runtime=runtime,
@@ -698,8 +709,8 @@ class PreparedDecoder:
                     zero_centered=False,
                     emit_norm=True,
                     has_addend=False,
-                    steering_basis=None if layer_steering is None else layer_steering.basis,
-                    steering_strength=0.0 if layer_steering is None else layer_steering.strength,
+                    steering_basis=layer_steering.basis if has_layer_steering else None,
+                    steering_strength=layer_steering.strength if has_layer_steering else 0.0,
                     release_dependents=True,
                 )
                 emit_mlp_norm = index != 0 and (self.sample or index + 1 < len(self.layers))
@@ -901,7 +912,11 @@ class PreparedDecoder:
         self.scratch = self.residual_output = None
         self.auxiliary = None
 
-    def _run_pipelined(self, runtime, residual, capture):
+    def _run_pipelined(self, runtime, residual, capture, *, steering=None, token_scale=None):
+        if steering is None:
+            steering = getattr(self, "steering", None)
+        if steering is None:
+            steering = getattr(getattr(self, "weights", None), "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
         res_a, res_b = residual[:h], residual[h:]
@@ -978,6 +993,9 @@ class PreparedDecoder:
                 att_a = cr_att_0.finish(p_att_a, out_b)
 
             p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+            layer_steering = None if steering is None else steering.layers.get(index)
+            if layer_steering is not None:
+                att_a = steer_attention(att_a, layer_steering, token_scale[:h])
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
             mixed_a, mlp_inj_a, mlp_av_a, mlp_as_a = mlp_hc.mix_runtime_mxfp8(res_a, norm_a)
             mlp_enc_a = None if mlp_av_a is None else make_mxfp8_encoded_bases(mlp_av_a, mlp_as_a)
@@ -985,6 +1003,8 @@ class PreparedDecoder:
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+            if layer_steering is not None:
+                att_b = steer_attention(att_b, layer_steering, token_scale[h:])
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b, mlp_inj_b, mlp_av_b, mlp_as_b = mlp_hc.mix_runtime_mxfp8(res_b, norm_b)
             mlp_enc_b = None if mlp_av_b is None else make_mxfp8_encoded_bases(mlp_av_b, mlp_as_b)
@@ -1024,9 +1044,13 @@ class PreparedDecoder:
                     self.context_capture(capture, features, self.context_layers.index(index) * 2560)
         return residual, normalized
 
-    def _run_row_shard_dma(self, runtime, residual, capture):
+    def _run_row_shard_dma(self, runtime, residual, capture, *, steering=None, token_scale=None):
         from hyperflare_recipes.components.row_shard_pack import pack_bf16_routes, unpack_bf16_routes
 
+        if steering is None:
+            steering = getattr(self, "steering", None)
+        if steering is None:
+            steering = getattr(getattr(self, "weights", None), "steering", None)
         h = self.half_tokens
         gdn_a, gdn_b, qsa_a, qsa_b = _split_prefill_metadata(runtime.gdn, runtime.qsa, h)
 
@@ -1042,11 +1066,16 @@ class PreparedDecoder:
         out_b = attention(mixed_b, metadata=gdn_b)
         att_a = cr_att_0.finish(p_att_a, out_b)
         p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
+        layer0_steering = None if steering is None else steering.layers.get(0)
+        if layer0_steering is not None:
+            att_a = steer_attention(att_a, layer0_steering, token_scale[:h])
         res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
         mixed_a, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
         moe_a = moe(mixed_a)
         att_b = cr_att_1.finish(p_att_b, moe_a)
         p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
+        if layer0_steering is not None:
+            att_b = steer_attention(att_b, layer0_steering, token_scale[h:])
         res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
         mixed_b, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
         moe_b = moe(mixed_b)
@@ -1079,11 +1108,17 @@ class PreparedDecoder:
 
         last_layer = len(self.layers) - 1
         final_hidden = None
+        if steering is not None:
+            token_scale_a = torch.index_select(token_scale, 0, self.shard_rows_a)
+            token_scale_b = torch.index_select(token_scale, 0, self.shard_rows_b)
+        else:
+            token_scale_a = token_scale_b = None
         for index in range(1, len(self.layers)):
             attn_hc, attention, mlp_hc, moe = self.layers[index]
             ops = self.row_shard_ops[index]
             is_qsa = index % 4 == 3
             has_row_gather = is_qsa and attention.sharded is not None and attention.sharded.mode == "row"
+            layer_steering = None if steering is None else steering.layers.get(index)
 
             if not is_qsa:
                 out_a = attention(mixed_a_full, metadata=gdn_a)
@@ -1109,6 +1144,8 @@ class PreparedDecoder:
                 att_a_sh = ops.rs_att_0.finish(p_rs_att_a, out_b)
                 p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(att_a_sh,), clone=False)
 
+            if layer_steering is not None:
+                att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
             mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
             routes_a_sh = moe.route_shard_runtime(mixed_a_sh)
@@ -1116,6 +1153,8 @@ class PreparedDecoder:
             att_b_sh = ops.rs_att_1.finish(p_rs_att_b, ffn_pack_a)
 
             p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_b_sh,), clone=False)
+            if layer_steering is not None:
+                att_b_sh = steer_attention(att_b_sh, layer_steering, token_scale_b)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b_sh, attn_inj_b)
             mixed_b_sh, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
             routes_b_sh = moe.route_shard_runtime(mixed_b_sh)
@@ -1206,15 +1245,31 @@ class PreparedDecoder:
             records = GDNLayerRecords.allocate(layers, rows, embedding.device,
                 key_heads=key_heads, value_heads=value_heads, width=width)
         capture = None if self.context_capture is None else self.context_capture.begin(runtime.capture_metadata)
+        steering = getattr(self, "steering", None)
+        if steering is None:
+            steering = getattr(getattr(self, "weights", None), "steering", None)
+        token_scale = getattr(runtime, "token_steering_scale", None)
+        if steering is not None and token_scale is None:
+            if getattr(runtime, "inputs", None) is None or runtime.inputs.steering_scales is None:
+                raise ValueError("steering-enabled Qwen decoder requires submission-row steering_scales")
+            token_scale = gather_token_steering_scale(
+                runtime.inputs.steering_scales,
+                runtime.qsa.request_ids,
+                runtime.qsa.query_positions >= 0,
+            )
         hidden = None
-        if self.row_shard_dma:
-            residual, hidden = self._run_row_shard_dma(runtime, residual, capture)
+        if getattr(self, "row_shard_dma", False):
+            residual, hidden = self._run_row_shard_dma(
+                runtime, residual, capture, steering=steering, token_scale=token_scale
+            )
             normalized = None
         elif self.pipelined_prefill:
-            residual, normalized = self._run_pipelined(runtime, residual, capture)
+            residual, normalized = self._run_pipelined(
+                runtime, residual, capture, steering=steering, token_scale=token_scale
+            )
         else:
             normalized = None
-            token_steering_scale = getattr(runtime, "token_steering_scale", None)
+            fused_reductions = getattr(self, "fused_reductions", None)
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
@@ -1228,35 +1283,25 @@ class PreparedDecoder:
                                       input_encoded_bases=attn_enc)
                 else:
                     block = attention(mixed, runtime.qsa, input_encoded_bases=attn_enc)
-                if self.fused_reductions:
-                    attn_fused = self.fused_reductions[index][0]
+                if fused_reductions:
+                    attn_fused = fused_reductions[index][0]
                     residual, normalized = attn_fused(
                         block,
                         residual,
                         injection,
-                        steering_token_scale=token_steering_scale if attn_fused.has_steering else None,
+                        steering_token_scale=token_scale if attn_fused.has_steering else None,
                     )
                 else:
                     if self.reductions:
                         block = self.reductions[index][0](block)
-                    if self.steering is not None and token_steering_scale is not None:
-                        layer_steering = self.steering.layers.get(index)
-                        if layer_steering is not None:
-                            from hyperflare_recipes.components.hyperconnection_overlap import (
-                                apply_rank2_steering,
-                            )
-
-                            block = apply_rank2_steering(
-                                block,
-                                layer_steering.basis,
-                                layer_steering.strength,
-                                token_steering_scale,
-                            )
+                    layer_steering = None if steering is None else steering.layers.get(index)
+                    if layer_steering is not None:
+                        block = steer_attention(block, layer_steering, token_scale)
                     residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                 mixed, injection, mlp_av, mlp_as = mlp_hc.mix_runtime_mxfp8(residual, normalized)
                 mlp_enc = None if mlp_av is None else make_mxfp8_encoded_bases(mlp_av, mlp_as)
-                if self.fused_reductions:
-                    mlp_fused = self.fused_reductions[index][1]
+                if fused_reductions:
+                    mlp_fused = fused_reductions[index][1]
                     if mlp_fused.has_addend:
                         routed, shared = moe(
                             mixed,
