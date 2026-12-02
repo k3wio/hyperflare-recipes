@@ -11,7 +11,7 @@ from functools import cached_property
 
 import torch
 from b12x.gemm.blockscaled import Weight
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import gdn_decode, gdn_prefill, short_conv
 from b12x.sequence.gdn_decode import gdn_decode_out
 from b12x.sequence.gdn_prefill import gdn_prefill_out
@@ -26,7 +26,7 @@ from hyperflare_recipes.components.recurrent import (
     prepare_sequence_binding,
 )
 from ignition.preparation.scratch import ScratchArena
-from ignition.preparation.tuning import register_finalizer
+from ignition.preparation.tuning import declare, register_finalizer
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.gdn_prefill_sm103 import PreparedGdnPrefill, PrefillBuffers
@@ -345,25 +345,39 @@ class PreparedGDN:
             "conv_state": state.convolution,
             "out": scratch.convolved_qkv,
         }
-        conv_caps = short_conv.Caps(
-            device=self.device,
-            mode=mode,
-            channels=module.conv_dim,
-            kernel_size=4,
-            max_tokens=self.tokens,
-            max_seqs=self.sequences,
-            max_state_slots=state.convolution.shape[0],
-            max_speculative_tokens=self.speculative_tokens,
+        fused_verify_supported = getattr(gdn_decode, "is_qwen_fused_verify_supported", None)
+        use_fused_verify = (
+            mode == "decode"
+            and (records is not None or in_place)
+            and 1 <= columns <= 8
+            and state.recurrent.dtype == torch.float32
+            and state.recurrent.stride()[1:] == (128 * 128, 128, 1)
+            and callable(fused_verify_supported)
+            and fused_verify_supported(self.device)
         )
-        self.conv_plan = short_conv.plan(
-            conv_caps,
-            invocation=short_conv.invocation_from_tensors(**conv_args),
+        fused_convolution = (
+            not use_fused_verify
+            and mode == "decode"
+            and records is not None
+            and metadata.state_indices.shape[1] > 1
         )
-        fused_convolution = mode == "decode" and records is not None and metadata.state_indices.shape[1] > 1
+        self.conv_plan = None
         self.conv_binding = None
-        if fused_convolution:
-            self.conv_plan = None
-        else:
+        if not use_fused_verify and not fused_convolution:
+            conv_caps = short_conv.Caps(
+                device=self.device,
+                mode=mode,
+                channels=module.conv_dim,
+                kernel_size=4,
+                max_tokens=self.tokens,
+                max_seqs=self.sequences,
+                max_state_slots=state.convolution.shape[0],
+                max_speculative_tokens=self.speculative_tokens,
+            )
+            self.conv_plan = short_conv.plan(
+                conv_caps,
+                invocation=short_conv.invocation_from_tensors(**conv_args),
+            )
             self.conv_binding = prepare_sequence_binding(
                 self.conv_plan,
                 conv_args,
@@ -386,9 +400,98 @@ class PreparedGDN:
             "a": scratch.a,
             "b": scratch.b,
         }
+        self.fused_verify_plan = None
+        self._fused_verify_records = None
+        self._fused_verify_in_place = False
+        self._fused_verify_record_layout = None
         self.recovered = None
         self.chunked = None
-        if mode == "decode" and (records is not None or in_place):
+        if use_fused_verify:
+            if records is not None:
+                record_width = records.delta.shape[2]
+                if (
+                    records.delta.shape[1:] != (self.value_heads, record_width, 128)
+                    or records.keys.shape[1:] != (self.key_heads, record_width, 128)
+                    or records.decay.shape[1:] != (self.value_heads, record_width)
+                    or records.keys.shape[0] != records.delta.shape[0]
+                    or records.decay.shape[0] != records.delta.shape[0]
+                    or records.delta.shape[0] < self.sequences
+                    or not columns <= record_width <= 16
+                    or any(
+                        t.dtype != torch.float32 or not t.is_contiguous() or t.device != self.device
+                        for t in (records.delta, records.keys, records.decay)
+                    )
+                ):
+                    raise ValueError(
+                        "recovered GDN verification requires contiguous FP32 per-request records for its head geometry"
+                    )
+            self._fused_verify_in_place = records is None
+            self._fused_verify_records = records
+            self._fused_verify_record_layout = (
+                None
+                if records is None
+                else tuple(
+                    (tuple(t.shape), tuple(t.stride()), t.dtype)
+                    for t in (records.delta, records.keys, records.decay)
+                )
+            )
+            self.fused_verify_plan = gdn_decode.plan_qwen_fused_verify(
+                device=self.device,
+                key_heads=self.key_heads,
+                value_heads=self.value_heads,
+                window=columns,
+                max_speculative_tokens=self.speculative_tokens,
+                conv_state=state.convolution,
+                conv_weight=self.conv_weight,
+                norm_weight=module.norm.weight,
+                a_log=module.A_log,
+                dt_bias=module.dt_bias,
+                state_indices=metadata.state_indices,
+                conv_slots=metadata.convolution_slots,
+                in_place=self._fused_verify_in_place,
+                gate_activation=module.norm.activation,
+                null_state_index=0,
+            )
+
+            def prepare_fused(prepared):
+                def run_prime():
+                    prepared.run_tensors(
+                        scratch.projected_qkv,
+                        self.conv_weight,
+                        metadata.convolution_slots,
+                        metadata.fresh,
+                        metadata.accepted_tokens,
+                        state.convolution,
+                        scratch.a,
+                        scratch.b,
+                        module.A_log,
+                        module.dt_bias,
+                        state.recurrent,
+                        metadata.query_start_loc,
+                        metadata.state_indices,
+                        metadata.num_seqs,
+                        metadata.num_tokens,
+                        scratch.gated.view(self.tokens, self.value_heads, 128),
+                        scratch.z.view(self.tokens, self.value_heads, 128),
+                        module.norm.weight,
+                        None if records is None else records.delta,
+                        None if records is None else records.keys,
+                        None if records is None else records.decay,
+                        eps=module.norm.variance_epsilon,
+                        scale=128 ** -0.5,
+                    )
+
+                return PreparedCall(run=run_prime)
+
+            declare(
+                session,
+                (
+                    self.fused_verify_plan.request(
+                        name=f"{name}.qwen_fused_verify", prepare_call=prepare_fused
+                    ),
+                ),
+            )
+        elif mode == "decode" and (records is not None or in_place):
             # Speculative verification records corrections and the round commits the accepted ones;
             # single-token rounds advance the committed state in place.
             self.recovered = PreparedRecoveredRecurrence(
@@ -465,7 +568,7 @@ class PreparedGDN:
             self.recurrent_binding = binding
             self.workspace = binding.scratch
 
-        if self.recovered is None and self.chunked is None:
+        if self.fused_verify_plan is None and self.recovered is None and self.chunked is None:
             self.recurrent_binding = prepare_sequence_binding(
                 self.recurrent_plan,
                 args,
@@ -532,6 +635,7 @@ class PreparedGDN:
             self.recurrence_scratch = (tuple(scratch.shape), tuple(scratch.stride()), scratch.dtype)
         self.conv_binding = None
         self.recurrent_binding = None
+        self._fused_verify_records = None
         self.scratch = None
         self.output_encoding = None
         self.workspace = None
@@ -548,6 +652,50 @@ class PreparedGDN:
         if metadata is None:
             raise ValueError("functional GDN requires metadata at invocation")
         state, module = self.state, self.module
+        fused_verify_plan = getattr(self, "fused_verify_plan", None)
+        if fused_verify_plan is not None:
+            if self._fused_verify_in_place:
+                if records is not None:
+                    raise ValueError("in-place GDN recurrence does not produce correction records")
+                delta = keys = decay = None
+            else:
+                if records is None:
+                    raise ValueError("functional GDN verification requires correction records")
+                delta, keys, decay = records.delta, records.keys, records.decay
+                layout = tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in (delta, keys, decay))
+                if (
+                    layout != self._fused_verify_record_layout
+                    or any(t.device != state.recurrent.device for t in (delta, keys, decay))
+                ):
+                    raise ValueError("GDN correction records differ from the prepared layout")
+            gated = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16, device=projected.device)
+            gdn_decode.qwen_gdn_fused_verify_out(
+                projected,
+                self.conv_weight,
+                metadata.convolution_slots,
+                metadata.fresh,
+                metadata.accepted_tokens,
+                state.convolution,
+                a,
+                b,
+                module.A_log,
+                module.dt_bias,
+                state.recurrent,
+                metadata.query_start_loc,
+                metadata.state_indices,
+                metadata.num_seqs,
+                metadata.num_tokens,
+                gated,
+                z.view_as(gated),
+                module.norm.weight,
+                module.norm.variance_epsilon,
+                128 ** -0.5,
+                fused_verify_plan.handle,
+                delta=delta,
+                keys=keys,
+                decay=decay,
+            )
+            return gated.view(self.tokens, -1), None
         if records is not None and self.recovered is None:
             raise ValueError("GDN correction records require a prepared verification recurrence")
         convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
@@ -661,6 +809,35 @@ class PreparedGDN:
 
     def run_sequence(self):
         scratch = self.scratch
+        if getattr(self, "fused_verify_plan", None) is not None:
+            records = self._fused_verify_records
+            gdn_decode.qwen_gdn_fused_verify_out(
+                scratch.projected_qkv,
+                self.conv_weight,
+                self.metadata.convolution_slots,
+                self.metadata.fresh,
+                self.metadata.accepted_tokens,
+                self.state.convolution,
+                scratch.a,
+                scratch.b,
+                self.module.A_log,
+                self.module.dt_bias,
+                self.state.recurrent,
+                self.metadata.query_start_loc,
+                self.metadata.state_indices,
+                self.metadata.num_seqs,
+                self.metadata.num_tokens,
+                scratch.gated.view(self.tokens, self.value_heads, 128),
+                scratch.z.view(self.tokens, self.value_heads, 128),
+                self.module.norm.weight,
+                self.module.norm.variance_epsilon,
+                128 ** -0.5,
+                self.fused_verify_plan.handle,
+                delta=None if records is None else records.delta,
+                keys=None if records is None else records.keys,
+                decay=None if records is None else records.decay,
+            )
+            return
         if self.conv_binding is not None:
             short_conv.run(self.conv_binding)
         if self.recovered is not None:
