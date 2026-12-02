@@ -46,6 +46,7 @@ from .attention import (
 from .decoder_prefill import PreparedDecoderSuffix
 from .config import DFly2Config
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
+from .steering import LayerSteering, steer_attention, steer_shared_expert
 
 
 @dataclass(frozen=True)
@@ -682,10 +683,12 @@ class PreparedLayer:
                  row_shard_dma=False, row_shard_roce=False, row_shard_attn=False,
                  shard_rows=None, replicated_attention=None,
                  kv_runtime=None, engram_min_gather_chunks=1, incoming_post=None, dfly_target_layer=None,
-                 shard_attention_scratch=None, window_target=None):
+                 shard_attention_scratch=None, window_target=None,
+                 steering: LayerSteering | None = None):
         s, text = scratch, pool.config.text
         self.scratch, self.carry = s, carry
         self.metadata = metadata
+        self.steering = steering
         self.image_mask = (torch.zeros(metadata.token_ids.shape, dtype=torch.bool, device=metadata.token_ids.device)
                            if mode == "prefill" and weights.experts.vision_correction is not None else None)
         self.boundary = boundary
@@ -1395,6 +1398,7 @@ class PreparedLayer:
             self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
             use_ffn_fused_mhc = (
                 self.split_mhc
+                and self.steering is None
                 and PreparedFusedMhcAllReducePostYNorm.fits(
                     runtime, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype,
                     device=source.device,
@@ -1592,7 +1596,10 @@ class PreparedLayer:
             .view(self.half_tokens, kv_cols)
         )
 
-    def _run_ffn_gathered(self, vals_full_bf16, meta_full=None):
+    def _run_ffn_gathered(self, vals_full_bf16, meta_full=None, *, token_scale=None):
+        steering = getattr(self, "steering", None)
+        if steering is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder layer requires per-token scale")
         if getattr(self, "ffn_packed_gather", False):
             hidden = 2 * self.ffn_vals_bf16_cols
             full_vals, full_srows, full_smma, route_ids, route_weights = _unpack_ffn_gathered(
@@ -1602,9 +1609,11 @@ class PreparedLayer:
             routed = self.experts(full_vals, route_ids, route_weights,
                                   a_scales=full_srows, router_logits=None,
                                   selected_logits=None, image_mask=None)
-            if getattr(self.shared, "supports_residual", False):
+            if steering is None and getattr(self.shared, "supports_residual", False):
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+            if steering is not None:
+                shared = steer_shared_expert(shared, steering, token_scale)
             return routed + shared, route_ids
         full_rows = vals_full_bf16.shape[0]
         if self.ffn_quantizer_plan is not None:
@@ -1622,9 +1631,11 @@ class PreparedLayer:
             routed = self.experts(full_vals, route_ids, route_weights,
                                   a_scales=full_srows, router_logits=None,
                                   selected_logits=None, image_mask=None)
-            if getattr(self.shared, "supports_residual", False):
+            if steering is None and getattr(self.shared, "supports_residual", False):
                 return self.shared(full_vals, encoded_bases=ffn_encoded_bases, residual=routed), route_ids
             shared = self.shared(full_vals, encoded_bases=ffn_encoded_bases)
+            if steering is not None:
+                shared = steer_shared_expert(shared, steering, token_scale)
             return routed + shared, route_ids
         route_words = meta_full.contiguous().view(torch.int32)
         top_k = route_words.shape[1] // 2
@@ -1633,9 +1644,11 @@ class PreparedLayer:
         RouteRecord(route_words).read(route_ids, route_weights)
         routed = self.experts(vals_full_bf16, route_ids, route_weights,
                               router_logits=None, selected_logits=None, image_mask=None)
-        if getattr(self.shared, "supports_residual", False):
+        if steering is None and getattr(self.shared, "supports_residual", False):
             return self.shared(vals_full_bf16, residual=routed), route_ids
         shared = self.shared(vals_full_bf16)
+        if steering is not None:
+            shared = steer_shared_expert(shared, steering, token_scale)
         return routed + shared, route_ids
 
     def _run_row_shard_dma(self, incoming, pre_mix, metadata, indices, selection, *,
@@ -1643,6 +1656,17 @@ class PreparedLayer:
                            engram_gathered=None, engram_overlap=None, engram_project=None,
                            ffn_engram_overlaps=None, shard_inputs=None):
         s_tok = self.shard_tokens
+        steering = getattr(self, "steering", None)
+        token_scale = getattr(metadata, "steering_scale", None)
+        if steering is not None:
+            if token_scale is None:
+                raise ValueError("steering-enabled decoder layer requires per-token scale")
+            scale_a_sh = torch.index_select(token_scale, 0, self.shard_rows_a)
+            scale_b_sh = torch.index_select(token_scale, 0, self.shard_rows_b)
+            scale_a_full = token_scale[:self.half_tokens]
+            scale_b_full = token_scale[self.half_tokens:]
+        else:
+            scale_a_sh = scale_b_sh = scale_a_full = scale_b_full = None
         incoming_post = getattr(self, "incoming_post", None)
         deferred_engram = False
         engram_proj = None
@@ -1745,6 +1769,8 @@ class PreparedLayer:
                     q_a, kv_a_full, iq_a, iw_a, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a,
                     pending_compress=pending_compress, **mla_kw)
+                if steering is not None:
+                    att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -1761,6 +1787,8 @@ class PreparedLayer:
                     q_b, kv_b_full, iq_b, iw_b, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b,
                     pending_compress=pending_compress, **mla_kw)
+                if steering is not None:
+                    att_b = steer_attention(att_b, steering, scale_b_sh)
                 if sel_a_sh is not None:
                     selection = ((sel_a_sh, sel_b_sh), selection[1], selection[2])
                 records = (wc, None)
@@ -1816,6 +1844,8 @@ class PreparedLayer:
                     q_a, kv_a_full, iq_a, iw_a, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a,
                     pending_compress=pending_compress, **mla_kw)
+                if steering is not None:
+                    att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -1826,6 +1856,8 @@ class PreparedLayer:
                     q_b, kv_b_full, iq_b, iw_b, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b,
                     pending_compress=pending_compress, **mla_kw)
+                if steering is not None:
+                    att_b = steer_attention(att_b, steering, scale_b_sh)
                 if sel_a_sh is not None:
                     selection = ((sel_a_sh, sel_b_sh), selection[1], selection[2])
                 records = (wc, None)
@@ -1854,6 +1886,8 @@ class PreparedLayer:
                 att_a = self.attention.run_shard_mla_wo(
                     q_a, wv_a_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a, **mla_kw)
+                if steering is not None:
+                    att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -1869,6 +1903,8 @@ class PreparedLayer:
                 att_b = self.attention.run_shard_mla_wo(
                     q_b, wv_b_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b, **mla_kw)
+                if steering is not None:
+                    att_b = steer_attention(att_b, steering, scale_b_sh)
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -1917,6 +1953,8 @@ class PreparedLayer:
                 att_a = self.attention.run_shard_mla_wo(
                     q_a, wv_a_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=0, shard_rows=self.shard_rows_a, layer_angles=angles_a, **mla_kw)
+                if steering is not None:
+                    att_a = steer_attention(att_a, steering, scale_a_sh)
                 next_mix_a = torch.empty_like(attn_mix_a)
                 res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                     att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -1926,6 +1964,8 @@ class PreparedLayer:
                 att_b = self.attention.run_shard_mla_wo(
                     q_b, wv_b_full, metadata, selection, indices=indices, window_cache=wc,
                     half_idx=1, shard_rows=self.shard_rows_b, layer_angles=angles_b, **mla_kw)
+                if steering is not None:
+                    att_b = steer_attention(att_b, steering, scale_b_sh)
                 records = (wc, None)
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
@@ -2019,6 +2059,8 @@ class PreparedLayer:
                 att_a = self.cr_att_0.finish(p_att_a, out_b)
 
             p_att_b = _start_concurrent(self.cr_att_1, out_b, dependencies=(att_a,), copy_input=False)
+            if steering is not None:
+                att_a = steer_attention(att_a, steering, scale_a_sh)
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, ffn_norm_a_sh = self.ffn_hc(
                 att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -2026,6 +2068,8 @@ class PreparedLayer:
             att_b = self.cr_att_1.finish(p_att_b, _ffn_shard_dep(ffn_a_sh))
 
             p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=att_b)
+            if steering is not None:
+                att_b = steer_attention(att_b, steering, scale_b_sh)
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, ffn_norm_b_sh = self.ffn_hc(
                 att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
@@ -2053,7 +2097,10 @@ class PreparedLayer:
         if ffn_eng_0 is not None:
             p_eng_0 = _start_concurrent(
                 cr_e0, eng_src_0, dependencies=(_ffn_pending_output(p_ffn_b),), copy_input=False)
-        partial_a, _ = self._run_ffn_gathered(vals_a_full, meta_a_full)
+        partial_a, _ = (
+            self._run_ffn_gathered(vals_a_full, meta_a_full, token_scale=scale_a_full)
+            if steering is not None else self._run_ffn_gathered(vals_a_full, meta_a_full)
+        )
         vals_b_full, meta_b_full, mlp0_dep = _finish_ffn_gather(1, p_ffn_b, partial_a)
         if p_eng_0 is not None:
             eng_chunk_0 = cr_e0.finish(p_eng_0, mlp0_dep)
@@ -2079,7 +2126,10 @@ class PreparedLayer:
         if ffn_eng_1 is not None:
             p_eng_1 = _start_concurrent(
                 cr_e1, eng_src_1, dependencies=(p_mlp_a.output,), copy_input=False)
-        partial_b, _ = self._run_ffn_gathered(vals_b_full, meta_b_full)
+        partial_b, _ = (
+            self._run_ffn_gathered(vals_b_full, meta_b_full, token_scale=scale_b_full)
+            if steering is not None else self._run_ffn_gathered(vals_b_full, meta_b_full)
+        )
         mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
         mlp1_dep = mlp_a
         if p_eng_1 is not None:
@@ -2120,6 +2170,10 @@ class PreparedLayer:
                             window_cache=None, image_mask=None, engram_projected=None,
                             engram_gathered=None, ffn_engram_overlaps=None, shard_inputs=None):
         s_tok = self.shard_tokens
+        steering = getattr(self, "steering", None)
+        token_scale = getattr(metadata, "steering_scale", None)
+        if steering is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder layer requires per-token scale")
         if self.engram is not None:
             if engram_gathered is not None:
                 incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
@@ -2138,6 +2192,9 @@ class PreparedLayer:
             attended, records, selection = self.attention(
                 norm_full, metadata, selection, indices=indices, window_cache=window_cache)
             attention_output = self.attention_reduce(attended)
+        if steering is not None:
+            scale_sh = torch.index_select(token_scale, 0, self.shard_rows)
+            attention_output = steer_attention(attention_output, steering, scale_sh)
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, ffn_norm_sh = self.ffn_hc(
             attention_output, residual, post, comb, pre_mix=attn_mix, pre_out=next_mix)
@@ -2197,7 +2254,10 @@ class PreparedLayer:
                 p_eng = _start_concurrent(cr_e, eng_src, dependencies=(eng_dep,), copy_input=False)
                 pending_engrams.append((cr_e, p_eng, st_e))
                 eng_dep = p_eng.output
-        partial, _ = self._run_ffn_gathered(vals_full, meta_full)
+        partial, _ = (
+            self._run_ffn_gathered(vals_full, meta_full, token_scale=token_scale)
+            if steering is not None else self._run_ffn_gathered(vals_full, meta_full)
+        )
         if pending_engrams:
             mlp_dep = partial
             for cr_e, p_eng, st_e in pending_engrams:
@@ -2388,6 +2448,10 @@ class PreparedLayer:
                 image_mask = metadata.token_ids >= 129280
         else:
             image_mask = None
+        steering = getattr(self, "steering", None)
+        token_scale = getattr(metadata, "steering_scale", None)
+        if steering is not None and token_scale is None:
+            raise ValueError("steering-enabled decoder layer requires per-token scale")
         if pipelined_ffn:
             if self.pipelined_attn is None:
                 if not self.pipelined_attn_hc:
@@ -2398,6 +2462,8 @@ class PreparedLayer:
                 att_a = self.att_reduce_0(attended[:h], dependencies=att_reduce_deps)
                 out_b = attended[h:]
             p_att_b = self.cr_att_1.start(out_b, dependencies=(att_a,))
+            if steering is not None:
+                att_a = steer_attention(att_a, steering, token_scale[:h])
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, norm_a = self.ffn_hc(
                 att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
@@ -2408,14 +2474,18 @@ class PreparedLayer:
             route_a = self.router(logits_a, image_mask=mask_a, **route_a_kwargs)
             routed_a = self.experts(norm_a, route_a.ids, route_a.weights, router_logits=logits_a,
                 selected_logits=route_a.selected_logits, image_mask=mask_a)
-            if getattr(self.shared, "supports_residual", False):
+            if steering is None and getattr(self.shared, "supports_residual", False):
                 partial_a = self.shared(norm_a, residual=routed_a)
             else:
                 shared_a = self.shared(norm_a)
+                if steering is not None:
+                    shared_a = steer_shared_expert(shared_a, steering, token_scale[:h])
                 partial_a = routed_a + shared_a
             att_b = self.cr_att_1.finish(p_att_b, partial_a)
 
             p_mlp_a = self.cr_mlp_0.start(partial_a, dependencies=(att_b,))
+            if steering is not None:
+                att_b = steer_attention(att_b, steering, token_scale[h:])
             next_mix_b = torch.empty_like(attn_mix_b)
             res_b, post_b, comb_b, norm_b = self.ffn_hc(
                 att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
@@ -2425,10 +2495,12 @@ class PreparedLayer:
             route_b = self.router(logits_b, image_mask=mask_b, **route_b_kwargs)
             routed_b = self.experts(norm_b, route_b.ids, route_b.weights, router_logits=logits_b,
                 selected_logits=route_b.selected_logits, image_mask=mask_b)
-            if getattr(self.shared, "supports_residual", False):
+            if steering is None and getattr(self.shared, "supports_residual", False):
                 partial_b = self.shared(norm_b, residual=routed_b)
             else:
                 shared_b = self.shared(norm_b)
+                if steering is not None:
+                    shared_b = steer_shared_expert(shared_b, steering, token_scale[h:])
                 partial_b = routed_b + shared_b
             mlp_a = self.cr_mlp_0.finish(p_mlp_a, partial_b)
 
@@ -2473,6 +2545,8 @@ class PreparedLayer:
                 pending_attn_hc = self.attention_hc.start_sinkhorn(residual, attended)
                 att_deps = (*att_reduce_deps, pending_attn_hc.pre_out)
                 attention_output = self.attention_reduce(attended, dependencies=att_deps)
+                if steering is not None:
+                    attention_output = steer_attention(attention_output, steering, token_scale)
                 post, comb, attn_mix = self.attention_hc.finish_sinkhorn(pending_attn_hc, attention_output)
                 residual, normalized, prequant_v, prequant_s = self.ffn_hc.post_y_norm(
                     attention_output, residual, post, comb, pre_mix=attn_mix)
@@ -2488,10 +2562,13 @@ class PreparedLayer:
             if pending_ffn_hc is not None:
                 shared = (self.shared(normalized) if self.concurrent_shared is None
                           else self.concurrent_shared.finish(pending, routed))
+                if steering is not None:
+                    shared = steer_shared_expert(shared, steering, token_scale)
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, shared)
                 incoming = (routed, shared, residual, post, comb)
             else:
-                if (self.concurrent_shared is None
+                if (steering is None
+                        and self.concurrent_shared is None
                         and not getattr(self.mlp_reduce, "fused_addend", False)
                         and getattr(self.shared, "supports_residual", False)):
                     summed = self.shared(normalized, residual=routed)
@@ -2500,6 +2577,8 @@ class PreparedLayer:
                 else:
                     shared = (self.shared(normalized) if self.concurrent_shared is None
                               else self.concurrent_shared.finish(pending, routed))
+                    if steering is not None:
+                        shared = steer_shared_expert(shared, steering, token_scale)
                     pending_ffn_hc = self.ffn_hc.start_sinkhorn(residual, shared, routed)
                     output = (self.mlp_reduce(routed, addend=shared, dependencies=(pending_ffn_hc.pre_out,))
                               if getattr(self.mlp_reduce, "fused_addend", False)
@@ -2511,6 +2590,8 @@ class PreparedLayer:
 
         attention_output = (self.attention_reduce(attended, dependencies=att_reduce_deps)
                             if att_reduce_deps else self.attention_reduce(attended))
+        if steering is not None:
+            attention_output = steer_attention(attention_output, steering, token_scale)
         next_mix = torch.empty_like(attn_mix)
         residual, post, comb, normalized = self.ffn_hc(attention_output, residual, post, comb,
             pre_mix=attn_mix, pre_out=next_mix)
@@ -2521,13 +2602,16 @@ class PreparedLayer:
         route = self.router(router_logits, image_mask=image_mask, **router_kwargs)
         routed = self.experts(normalized, route.ids, route.weights, router_logits=router_logits,
                               selected_logits=route.selected_logits, image_mask=image_mask)
-        if (self.concurrent_shared is None
+        if (steering is None
+                and self.concurrent_shared is None
                 and not getattr(self.mlp_reduce, "fused_addend", False)
                 and getattr(self.shared, "supports_residual", False)):
             output = self.mlp_reduce(self.shared(normalized, residual=routed))
         else:
             shared = (self.shared(normalized) if self.concurrent_shared is None
                       else self.concurrent_shared.finish(pending, routed))
+            if steering is not None:
+                shared = steer_shared_expert(shared, steering, token_scale)
             output = (self.mlp_reduce(routed, addend=shared)
                       if getattr(self.mlp_reduce, "fused_addend", False) else self.mlp_reduce(routed + shared))
         incoming = ((self.post(output, residual, post, comb),) if self.post is not None
@@ -2897,7 +2981,8 @@ class PreparedDecoder:
                 engram_min_gather_chunks=engram_min_chunks,
                 incoming_post=incoming_post,
                 shard_attention_scratch=roce_attn_scratch if layer_row_shard_roce_attn else None,
-                window_target=roce_window_target if layer_row_shard_roce_attn else None)
+                window_target=roce_window_target if layer_row_shard_roce_attn else None,
+                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index))
             if pipelined_attn_hc:
                 prev_plan = self.layers[index - 1].cr_mlp_1.reduce.plan
                 if (prepared_layer.engram is not None
@@ -3083,6 +3168,8 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         source_metadata = metadata
+        if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
+            raise ValueError("steering-enabled decoder requires per-token scale metadata")
         raw_history = self.table_requests(metadata)
         tokens = (metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
                   if self.vision is not None else metadata.token_ids)

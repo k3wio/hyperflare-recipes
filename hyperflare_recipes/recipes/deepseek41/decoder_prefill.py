@@ -35,7 +35,8 @@ class PreparedDecoderSuffix:
             raise ValueError("decoder suffix packing requires one prefill chunk larger than its window")
         self.window = window
         self.metadata = Metadata.allocate(window, 1, metadata.page_table.shape[1], metadata.positions.device,
-                                          samples=metadata.sample_indices.numel())
+                                          samples=metadata.sample_indices.numel(),
+                                          steering=getattr(metadata, "steering_scale", None) is not None)
         self.replay_start = torch.zeros_like(metadata.starts)
 
     def functional(self):
@@ -64,5 +65,10 @@ class PreparedDecoderSuffix:
             token_page_table=pages.expand(self.window, -1),
             live_counts=torch.cat((kept.view(1).int(), source.live_counts[1:])),
             max_query_tokens=self.window,
+            steering_scale=(
+                None
+                if getattr(source, "steering_scale", None) is None
+                else torch.where(live[:, None], source.steering_scale[indices], 0.0)
+            ),
         )
         return DecoderSuffix(metadata, indices, live, torch.where(skipped > 0, starts, 0))
