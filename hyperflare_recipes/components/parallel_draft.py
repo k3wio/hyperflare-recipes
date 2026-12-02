@@ -95,7 +95,10 @@ class PreparedParallelDraftRound:
         forwards = o.forwards if forwards is None else forwards
         self.rows = torch.arange(b, device=device)
         self.draft_positions = torch.arange(w - 1, device=device) if self.vocabulary_parallel else None
-        self.metadata = Metadata.allocate(tokens, b, blocks, device, samples=b * w, max_query_tokens=w)
+        self.metadata = Metadata.allocate(
+            tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
+            steering=getattr(o.inputs, "steering_scales", None) is not None,
+        )
         self.validator = prepare_batch(
             o.inputs,
             o.requests,
@@ -803,7 +806,8 @@ class PreparedParallelDraftRound:
         states = o.inputs.request_state_rows[safe, 0]
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
-            sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets)
+            sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
+            steering_scales=getattr(o.inputs, "steering_scales", None))
         hidden, logits, auxiliary, records = self.decoder(metadata)
         pending_context = None
         use_compact = bool(getattr(self, "use_compact_target_logits", False))

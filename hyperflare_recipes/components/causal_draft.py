@@ -30,7 +30,9 @@ class PreparedCausalDraftRound:
         self.hidden = o.weights.config.hidden
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
         self.rows = torch.arange(b, device=device)
-        self.metadata = Metadata.allocate(b * w, b, blocks, device, samples=b * w)
+        self.metadata = Metadata.allocate(
+            b * w, b, blocks, device, samples=b * w, steering=getattr(self.inputs, "steering_scales", None) is not None,
+        )
         self.validator = PreparedBatch(o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
             mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w)
         self.validation = PreparedAllReduce(self.validator.validation_input, self.validator.validation_sum,
@@ -139,8 +141,15 @@ class PreparedCausalDraftRound:
             self.draft_generation.copy_(torch.where(matches.any(1), self.requests.generation, self.draft_generation))
         self.draft.finish(draft_state, before, states, active)
         candidates[:, 1:].copy_(drafts)
-        metadata = Metadata.allocate(b * w, b, self.blocks, slots.device, samples=b * w)
-        metadata.set(before, limits, states, self.inputs.page_tables[safe], candidates, self.inputs.live_rows)
+        steering_scales = getattr(self.inputs, "steering_scales", None)
+        metadata = Metadata.allocate(
+            b * w, b, self.blocks, slots.device, samples=b * w,
+            steering=steering_scales is not None,
+        )
+        metadata.set(
+            before, limits, states, self.inputs.page_tables[safe], candidates, self.inputs.live_rows,
+            steering_scales=steering_scales,
+        )
         hidden, logits, auxiliary, records = self.decoder(metadata)
         p = target.run(scratch["target"], logits.view(b, w, -1), candidates=drafts)
         target_valid = scratch["target"]["valid"]
