@@ -106,10 +106,11 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
             return BF16Scratch(n, seqs)
 
     def build(*, tokens=4096, world_size=2, supports_row_shard=True, layer_outputs=None,
-              sample=True, overlap=True):
+              sample=True, overlap=True, maintain_draft_state=False):
         decoder_mod, weights, _scratch, state, qsa_states, _ = _build_stub_decoder_env(
             monkeypatch, tokens=tokens, rows=1, hc_lowrank=320, world_size=world_size,
         )
+        state.maintain_draft_state = maintain_draft_state
         scratch = BF16Scratch(tokens, rows=1)
         monkeypatch.setattr(decoder_mod, "_is_dma_runtime", lambda rt: isinstance(rt, FakeRowShardDMA))
         monkeypatch.setattr(collectives_mod, "_dma", lambda rt: isinstance(rt, FakeRowShardDMA))
@@ -156,12 +157,26 @@ def test_qwen38_decoder_row_shard_dma_gating(monkeypatch):
     assert dec_tp2.shard_rows_b.tolist() == list(range(2048, 3072))
     assert arena_tp2.parallel_pairs
 
-    # Non-sampling prefill skips final_hidden_gather while keeping row-sharded DMA active.
+    # Non-sampling prefill without draft residual state runs the final QSA layer
+    # cache-only, skipping both final hidden and final residual gathers.
     dec_nosample, _ = build(tokens=4096, world_size=2, sample=False)
     assert dec_nosample.row_shard_dma is True
+    assert dec_nosample.last_layer_cache_only is True
     assert dec_nosample.final_mixer is None
+    assert dec_nosample.layers[-1][2] is None
+    assert dec_nosample.row_shard_ops[-1].rs_att_0 is None
     assert dec_nosample._row_shard_final_hidden_gather_0 is None
-    assert dec_nosample._row_shard_final_res_gather_0 is not None
+    assert dec_nosample._row_shard_final_res_gather_0 is None
+
+    # Non-sampling prefill that preserves draft residual state (classic MTP)
+    # runs the final layer normally and retains final_res_gather.
+    dec_nosample_mtp, _ = build(tokens=4096, world_size=2, sample=False, maintain_draft_state=True)
+    assert dec_nosample_mtp.row_shard_dma is True
+    assert dec_nosample_mtp.last_layer_cache_only is False
+    assert dec_nosample_mtp.final_mixer is None
+    assert dec_nosample_mtp.layers[-1][2] is not None
+    assert dec_nosample_mtp._row_shard_final_hidden_gather_0 is None
+    assert dec_nosample_mtp._row_shard_final_res_gather_0 is not None
 
     # layer_outputs trace disables row-sharded DMA and falls back to full-half pipelined AllReduce.
     trace = torch.zeros((48, 4096, 10240), dtype=torch.bfloat16)

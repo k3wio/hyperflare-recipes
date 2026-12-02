@@ -742,7 +742,8 @@ class PreparedDecoder:
             lookahead_inputs=lookahead_inputs if state.mode == "prefill" else None)
         if not self.row_shard_dma and not self.pipelined_prefill and len(self.layers) > 1:
             layer1_hc = self.layers[1][0]
-            self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
+            if hasattr(self.ple, "prepare_residual_norm") and hasattr(layer1_hc, "norm_gain"):
+                self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
         if self.sample:
             if self._single_row_final_mixer:
                 final_hc_scratch = replace(scratch.hyperconnection.rows(1), block_input=scratch.hidden[:1])
