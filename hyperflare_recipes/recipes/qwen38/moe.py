@@ -118,7 +118,8 @@ class PreparedSharedExpert(PreparedMLP):
     """MXFP8 or stored BF16 SwiGLU with BF16 SiLU and sigmoid boundaries."""
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
-                 scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None):
+                 scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
+                 input_encoded=None):
         if source.ndim != 2 or source.shape[1] != 2560 or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, 2560]")
         def geometry(weight):
@@ -139,9 +140,18 @@ class PreparedSharedExpert(PreparedMLP):
                 raise ValueError(f"shared expert {field} requires contiguous BF16 [{tokens}, {width}] on {device}")
             setattr(self, field, tensor)
         self.scratch = scratch
+        from hyperflare_recipes.components import sm103
+
+        self.accepts_input_encoded = (
+            input_encoded is not None
+            and not sm103.is_sm103(device)
+            and projection_workspace is not None
+            and isinstance(weights.gate_up, blockscaled.MXFP8LinearWeight)
+        )
         super().__init__(source, MLPWeights(weights.gate_up, weights.down), self.gate_up,
             self.intermediate, self.projected, session=session, name=name,
-            workspace=projection_workspace, activation_mode="auto")
+            workspace=projection_workspace, activation_mode="auto",
+            encoded=input_encoded if self.accepts_input_encoded else None)
         self.output = scratch.output
         self.gate_projection = UnquantizedProjection(source, weights.gate, self.gate_logits,
             session=session, name=f"{name}.shared_gate")
@@ -152,8 +162,9 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = self.gate_logits = self.projected = None
         return self
 
-    def project_runtime(self, source):
-        return super().__call__(source), self.gate_projection(source)
+    def project_runtime(self, source, *, encoded_bases=None):
+        up_kw = {"encoded_bases": encoded_bases} if (self.accepts_input_encoded and encoded_bases is not None) else {}
+        return super().__call__(source, **up_kw), self.gate_projection(source)
 
     @staticmethod
     def finish_runtime(projected, gate, routed=None):
@@ -171,7 +182,8 @@ class PreparedQwenMoe:
 
     def __init__(self, source, weights: QwenMoeWeights, *, session: PreparationSession, name: str,
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
-                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False):
+                 projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False,
+                 input_encoded=None):
         if (weights.experts.num_experts, weights.experts.hidden_size) != (512, 2560):
             raise ValueError("Qwen MoE requires all 512 experts with hidden size 2560")
         if tuple(weights.router.shape) != (512, 2560):
@@ -189,14 +201,32 @@ class PreparedQwenMoe:
         self.router_projection = UnquantizedProjection(source, weights.router, self.router_logits,
             session=session, name=f"{name}.router")
         self.routing = PreparedRouter(self.router_logits, self.router, session=session, name=f"{name}.route_topk")
+        will_concurrent_shared = (
+            source.shape[0] <= 256 and isinstance(workspace, ScratchArena) and workspace is projection_workspace
+            and workspace.overlap
+        )
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-            scratch=scratch.shared, projection_workspace=projection_workspace)
+            scratch=scratch.shared, projection_workspace=projection_workspace,
+            input_encoded=None if will_concurrent_shared else input_encoded)
+        self.accepts_input_encoded = self.shared.accepts_input_encoded
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill)
+        self.can_split_output = not getattr(self.experts, "reduces_into_shared", False)
+        self._experts_accept_prequant = False
+        tokens = int(source.shape[0])
+
+        def finalize_prequant():
+            try:
+                from b12x.moe.fused_moe import supports_prequant_mxfp8
+            except ImportError:
+                return
+            if not getattr(self.experts, "integrated_routing", False) and hasattr(self.experts, "plan"):
+                self._experts_accept_prequant = bool(supports_prequant_mxfp8(self.experts.plan, tokens))
+
+        register_finalizer(session, finalize_prequant)
         self.concurrent_shared = None
-        if (source.shape[0] <= 256 and isinstance(workspace, ScratchArena) and workspace is projection_workspace
-                and workspace.overlap):
+        if will_concurrent_shared:
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),
                 gate_projection=self.shared.gate_projection, session=session, workspace=workspace)
@@ -219,25 +249,49 @@ class PreparedQwenMoe:
         self.routed_output = self.output = None
         return self
 
-    def _functional(self, source):
+    def _functional(self, source, *, split_output: bool = False, input_encoded_bases=None,
+                    prequant_a_values=None, prequant_a_scales=None):
         if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
+            projected, gate = self.shared.project_runtime(source, encoded_bases=input_encoded_bases)
         else:
             pending = self.concurrent_shared.start(source)
         logits = self.router_projection(source)
         routes = self.routing(logits)
         if getattr(self.experts, "reduces_into_shared", False):
+            if split_output:
+                raise ValueError("split_output is unsupported when routed experts reduce into shared output")
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
             if self.concurrent_shared is not None:
                 projected = self.concurrent_shared.finish(pending, staged.rows)
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights)
+        expert_kw = {}
+        if (
+            prequant_a_values is not None
+            and prequant_a_scales is not None
+            and (getattr(self, "_experts_accept_prequant", False)
+                 or getattr(self.experts, "accepts_prequant_mxfp8", False))
+        ):
+            expert_kw = dict(
+                prequant_a_values=prequant_a_values.view(torch.uint8),
+                prequant_a_scales=prequant_a_scales.view(torch.uint8),
+            )
+        routed = self.experts(source, routes.ids, routes.weights, **expert_kw)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
+        if split_output:
+            shared = self.shared.finish_runtime(projected, gate)
+            return routed, shared
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def __call__(self, source: torch.Tensor) -> torch.Tensor:
-        return self._functional(source)
+    def __call__(self, source: torch.Tensor, *, split_output: bool = False, input_encoded_bases=None,
+                 prequant_a_values=None, prequant_a_scales=None):
+        return self._functional(
+            source,
+            split_output=split_output,
+            input_encoded_bases=input_encoded_bases,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
+        )

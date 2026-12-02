@@ -19,7 +19,11 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
 
-from .hyperconnection import packed_down_projection, hyperconnection_extents
+from .hyperconnection import (
+    hyperconnection_extents,
+    make_mxfp8_encoded_bases,
+    packed_down_projection,
+)
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
@@ -350,8 +354,12 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None):
+                 lookahead_inputs=None, steering=None):
+        from hyperflare_recipes.components import sm103
         from hyperflare_recipes.components.embedding import PreparedEmbedding
+        from hyperflare_recipes.components.hyperconnection_overlap import (
+            PreparedFusedGrAllReduceCombineNorm,
+        )
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
 
@@ -421,34 +429,69 @@ class PreparedDecoder:
             layer_gdn_meta = state.gdn
             layer_qsa_meta = state.qsa
         source = layer_scratch.hyperconnection.block_input
+        self.steering = steering
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
-        self.layers, self.reductions, self.pipelined_reductions = [], [], []
+        self.use_fused_gr_allreduce = (
+            not self.pipelined_prefill
+            and runtime is not None
+            and PreparedFusedGrAllReduceCombineNorm.fits(
+                runtime,
+                state.tokens,
+                2560,
+                torch.float32,
+                streams=4,
+                device=scratch.residual.device,
+            )
+        )
+        input_encoded = None
+        if (
+            not sharded_hc
+            and source.is_cuda
+            and not sm103.is_sm103(source.device)
+            and (state.mode == "prefill" or getattr(session, "native_dense_activations", False))
+        ):
+            from b12x.quantization import mxfp8
+
+            shapes = mxfp8.dense_rows_storage_shapes(source.shape[0], source.shape[1])
+            bases = tuple(
+                torch.zeros(shape, dtype=dtype, device=source.device)
+                for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True)
+            )
+            bases[1].fill_(127)
+            bases[2].fill_(127)
+            input_encoded = mxfp8.dense_rows_from_bases(*bases)
+        self.layers, self.reductions, self.pipelined_reductions, self.fused_reductions = [], [], [], []
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
-            attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
-                priming_state=layer_scratch.residual, session=session, name=f"{prefix}.attn_hc",
-                runtime=runtime, coordinator=coordinator)
-            mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, layer_scratch.hyperconnection,
-                priming_state=layer_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
-                runtime=runtime, coordinator=coordinator)
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
                     workspace=workspaces, projection_workspace=workspaces,
                     max_cache_pages=max_cache_pages, draft_tokens=state.pool.layout.speculative_tokens,
                     shard=shard, qsa_gather_runtime=qsa_gather_runtime,
-                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator)
+                    qsa_shard_mode=qsa_shard_mode, coordinator=coordinator,
+                    input_encoded=input_encoded)
             else:
                 attention = PreparedGDN(module.linear_attn, layer_weights.attention, source,
                     layer_scratch.gdn, state.pool.gdn[index], layer_gdn_meta, mode=state.mode,
                     session=session, name=f"{prefix}.gdn", checkpoint_export=False,
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
-                    partitions=getattr(state, "gdn_partitions", None))
+                    partitions=getattr(state, "gdn_partitions", None),
+                    input_encoded=input_encoded)
             moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                 scratch=layer_scratch.moe, workspace=workspaces,
-                projection_workspace=workspaces, prefill=state.mode == "prefill")
+                projection_workspace=workspaces, prefill=state.mode == "prefill",
+                input_encoded=input_encoded)
+            attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
+                priming_state=layer_scratch.residual, session=session, name=f"{prefix}.attn_hc",
+                runtime=runtime, coordinator=coordinator,
+                emit_mxfp8=getattr(attention, "accepts_input_encoded", False))
+            mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, layer_scratch.hyperconnection,
+                priming_state=layer_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
+                runtime=runtime, coordinator=coordinator,
+                emit_mxfp8=getattr(moe, "accepts_input_encoded", False))
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if self.pipelined_prefill:
                 from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce
@@ -473,14 +516,19 @@ class PreparedDecoder:
                     ConcurrentAllReduce(mlp_reduce_1, workspace=workspaces, session=session,
                         parallel_plans=_hc_plans(mlp_hc)),
                 ))
-            elif runtime is not None:
+            elif runtime is not None and not self.use_fused_gr_allreduce:
                 from hyperflare_recipes.components.collectives import PreparedAllReduce
 
-                self.reductions.append(tuple(PreparedAllReduce(value, scratch.hidden,
-                    runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.{label}_reduce")
-                    for label, value in (("attention", attention.scratch.output), ("moe", moe.output))))
+                self.reductions.append((
+                    PreparedAllReduce(attention.scratch.output, scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.attention_reduce"),
+                    PreparedAllReduce(moe.output, scratch.hidden,
+                        runtime=runtime, session=session, coordinator=coordinator, name=f"{prefix}.moe_reduce",
+                        has_addend=getattr(moe, "can_split_output", False)),
+                ))
             if progress is not None:
                 progress(f"prepared {name} layer {index + 1}/48")
+        input_encoded = None
         module = language.layers[1].ple
         self.ple = PreparedPLE(module,
             {key: getattr(module, key).weight for key in ("key_proj", "value_proj")},
@@ -495,13 +543,51 @@ class PreparedDecoder:
                 session=session, name=f"{name}.final_mixer", runtime=runtime, coordinator=coordinator)
             if self.sample else None
         )
-        for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
-            attn_hc.prepare_combine_norm(mlp_hc, priming_state=layer_scratch.residual,
-                session=session, name=f"{name}.layer{index}.attn_combine_norm")
-            if index != 0 and (self.sample or index + 1 < len(self.layers)):
-                following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
-                mlp_hc.prepare_combine_norm(following, priming_state=layer_scratch.residual,
-                    session=session, name=f"{name}.layer{index}.mlp_combine_norm")
+        if self.use_fused_gr_allreduce:
+            for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
+                layer_steering = None if steering is None else steering.layers.get(index)
+                attn_fused = PreparedFusedGrAllReduceCombineNorm(
+                    layer_scratch.residual,
+                    runtime=runtime,
+                    session=session,
+                    hidden=2560,
+                    streams=4,
+                    norm_weight=mlp_hc.norm_gain,
+                    norm_eps=mlp_hc.eps,
+                    zero_centered=False,
+                    emit_norm=True,
+                    has_addend=False,
+                    steering_basis=None if layer_steering is None else layer_steering.basis,
+                    steering_strength=0.0 if layer_steering is None else layer_steering.strength,
+                    release_dependents=True,
+                )
+                emit_mlp_norm = index != 0 and (self.sample or index + 1 < len(self.layers))
+                following = (
+                    (self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer)
+                    if emit_mlp_norm else None
+                )
+                mlp_fused = PreparedFusedGrAllReduceCombineNorm(
+                    layer_scratch.residual,
+                    runtime=runtime,
+                    session=session,
+                    hidden=2560,
+                    streams=4,
+                    norm_weight=None if following is None else following.norm_gain,
+                    norm_eps=1e-6 if following is None else following.eps,
+                    zero_centered=False,
+                    emit_norm=emit_mlp_norm,
+                    has_addend=getattr(moe, "can_split_output", False),
+                    release_dependents=emit_mlp_norm,
+                )
+                self.fused_reductions.append((attn_fused, mlp_fused))
+        else:
+            for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
+                attn_hc.prepare_combine_norm(mlp_hc, priming_state=layer_scratch.residual,
+                    session=session, name=f"{name}.layer{index}.attn_combine_norm")
+                if index != 0 and (self.sample or index + 1 < len(self.layers)):
+                    following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
+                    mlp_hc.prepare_combine_norm(following, priming_state=layer_scratch.residual,
+                        session=session, name=f"{name}.layer{index}.mlp_combine_norm")
         if self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
@@ -588,6 +674,9 @@ class PreparedDecoder:
         for group in self.pipelined_reductions:
             for reduction in group:
                 reduction.functional(session=session)
+        for pair in self.fused_reductions:
+            for reduction in pair:
+                reduction.functional(session=session)
         self.ple.functional(session=session)
         if self.final_mixer is not None:
             self.final_mixer.functional(session=session)
@@ -630,16 +719,17 @@ class PreparedDecoder:
                     self.layer_outputs[index - 1][:h].copy_(res_a)
                 if (index - 1) in self.context_layers:
                     prev_feat_a = res_a.view(-1, 4, 2560).mean(dim=1)
-            mixed_a, attn_inj_a = attn_hc.mix_runtime(res_a, norm_a)
+            mixed_a, attn_inj_a, attn_av_a, attn_as_a = attn_hc.mix_runtime_mxfp8(res_a, norm_a)
+            attn_enc_a = None if attn_av_a is None else make_mxfp8_encoded_bases(attn_av_a, attn_as_a)
             if not is_qsa:
-                out_a = attention(mixed_a, metadata=gdn_a)
+                out_a = attention(mixed_a, metadata=gdn_a, input_encoded_bases=attn_enc_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
                     att0_deps = (prev_mlp_b,)
                 else:
                     att0_deps = ()
             elif has_row_gather:
-                stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
+                stage_a = attention.pre_gather_runtime(mixed_a, qsa_a, input_encoded_bases=attn_enc_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
                     gather_deps_a = (prev_mlp_b,)
@@ -648,7 +738,7 @@ class PreparedDecoder:
                 out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a)
                 att0_deps = (out_a,)
             else:
-                out_a = attention(mixed_a, qsa_a)
+                out_a = attention(mixed_a, qsa_a, input_encoded_bases=attn_enc_a)
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
                     att0_deps = (prev_mlp_b,)
@@ -668,28 +758,31 @@ class PreparedDecoder:
                         self.context_layers.index(index - 1) * 2560,
                     )
                 pending_prev = None
-            mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+            mixed_b, attn_inj_b, attn_av_b, attn_as_b = attn_hc.mix_runtime_mxfp8(res_b, norm_b)
+            attn_enc_b = None if attn_av_b is None else make_mxfp8_encoded_bases(attn_av_b, attn_as_b)
             if not is_qsa:
-                out_b = attention(mixed_b, metadata=gdn_b)
+                out_b = attention(mixed_b, metadata=gdn_b, input_encoded_bases=attn_enc_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
             elif has_row_gather:
-                stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
+                stage_b = attention.pre_gather_runtime(mixed_b, qsa_b, input_encoded_bases=attn_enc_b)
                 att_a = cr_att_0.finish(p_att_a, stage_b.send)
                 out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(att_a,))
             else:
-                out_b = attention(mixed_b, qsa_b)
+                out_b = attention(mixed_b, qsa_b, input_encoded_bases=attn_enc_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
 
             p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
-            mixed_a, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
-            moe_a = moe(mixed_a)
+            mixed_a, mlp_inj_a, mlp_av_a, mlp_as_a = mlp_hc.mix_runtime_mxfp8(res_a, norm_a)
+            mlp_enc_a = None if mlp_av_a is None else make_mxfp8_encoded_bases(mlp_av_a, mlp_as_a)
+            moe_a = moe(mixed_a, input_encoded_bases=mlp_enc_a, prequant_a_values=mlp_av_a, prequant_a_scales=mlp_as_a)
             att_b = cr_att_1.finish(p_att_b, moe_a)
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
-            mixed_b, mlp_inj_b = mlp_hc.mix_runtime(res_b, norm_b)
-            moe_b = moe(mixed_b)
+            mixed_b, mlp_inj_b, mlp_av_b, mlp_as_b = mlp_hc.mix_runtime_mxfp8(res_b, norm_b)
+            mlp_enc_b = None if mlp_av_b is None else make_mxfp8_encoded_bases(mlp_av_b, mlp_as_b)
+            moe_b = moe(mixed_b, input_encoded_bases=mlp_enc_b, prequant_a_values=mlp_av_b, prequant_a_scales=mlp_as_b)
             mlp_a = cr_mlp_0.finish(p_mlp_a, moe_b)
 
             p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(mlp_a,))
@@ -744,29 +837,93 @@ class PreparedDecoder:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
         else:
             normalized = None
+            token_steering_scale = getattr(runtime, "token_steering_scale", None)
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                     normalized = None
-                mixed, injection = attn_hc.mix_runtime(residual, normalized)
+                mixed, injection, attn_av, attn_as = attn_hc.mix_runtime_mxfp8(residual, normalized)
+                attn_enc = None if attn_av is None else make_mxfp8_encoded_bases(attn_av, attn_as)
                 if index % 4 != 3:
                     layer_records = None if records is None or index not in records.layers else records[index]
                     block = attention(mixed, records=layer_records, metadata=runtime.gdn,
-                                      partitions=getattr(runtime, "gdn_partitions", None))
+                                      partitions=getattr(runtime, "gdn_partitions", None),
+                                      input_encoded_bases=attn_enc)
                 else:
-                    block = attention(mixed, runtime.qsa)
-                if self.reductions:
-                    block = self.reductions[index][0](block)
-                residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
-                mixed, injection = mlp_hc.mix_runtime(residual, normalized)
-                block = moe(mixed)
-                if self.reductions:
-                    block = self.reductions[index][1](block)
-                if index == 0 or (not self.sample and index + 1 == len(self.layers)):
-                    residual = mlp_hc.combine_runtime(residual, block, injection)
-                    normalized = None
+                    block = attention(mixed, runtime.qsa, input_encoded_bases=attn_enc)
+                if self.fused_reductions:
+                    attn_fused = self.fused_reductions[index][0]
+                    residual, normalized = attn_fused(
+                        block,
+                        residual,
+                        injection,
+                        steering_token_scale=token_steering_scale if attn_fused.has_steering else None,
+                    )
                 else:
-                    residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
+                    if self.reductions:
+                        block = self.reductions[index][0](block)
+                    if self.steering is not None and token_steering_scale is not None:
+                        layer_steering = self.steering.layers.get(index)
+                        if layer_steering is not None:
+                            from hyperflare_recipes.components.hyperconnection_overlap import (
+                                apply_rank2_steering,
+                            )
+
+                            block = apply_rank2_steering(
+                                block,
+                                layer_steering.basis,
+                                layer_steering.strength,
+                                token_steering_scale,
+                            )
+                    residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
+                mixed, injection, mlp_av, mlp_as = mlp_hc.mix_runtime_mxfp8(residual, normalized)
+                mlp_enc = None if mlp_av is None else make_mxfp8_encoded_bases(mlp_av, mlp_as)
+                if self.fused_reductions:
+                    mlp_fused = self.fused_reductions[index][1]
+                    if mlp_fused.has_addend:
+                        routed, shared = moe(
+                            mixed,
+                            split_output=True,
+                            input_encoded_bases=mlp_enc,
+                            prequant_a_values=mlp_av,
+                            prequant_a_scales=mlp_as,
+                        )
+                        residual, normalized = mlp_fused(
+                            routed, residual, injection, input_addend=shared
+                        )
+                    else:
+                        block = moe(
+                            mixed,
+                            input_encoded_bases=mlp_enc,
+                            prequant_a_values=mlp_av,
+                            prequant_a_scales=mlp_as,
+                        )
+                        residual, normalized = mlp_fused(block, residual, injection)
+                else:
+                    mlp_reduce = self.reductions[index][1] if self.reductions else None
+                    if mlp_reduce is not None and getattr(mlp_reduce, "fused_addend", False):
+                        routed, shared = moe(
+                            mixed,
+                            split_output=True,
+                            input_encoded_bases=mlp_enc,
+                            prequant_a_values=mlp_av,
+                            prequant_a_scales=mlp_as,
+                        )
+                        block = mlp_reduce(routed, addend=shared)
+                    else:
+                        block = moe(
+                            mixed,
+                            input_encoded_bases=mlp_enc,
+                            prequant_a_values=mlp_av,
+                            prequant_a_scales=mlp_as,
+                        )
+                        if mlp_reduce is not None:
+                            block = mlp_reduce(block)
+                    if index == 0 or (not self.sample and index + 1 == len(self.layers)):
+                        residual = mlp_hc.combine_runtime(residual, block, injection)
+                        normalized = None
+                    else:
+                        residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
