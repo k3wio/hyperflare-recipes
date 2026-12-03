@@ -381,10 +381,7 @@ def _ple_gate_norm_5x512(
     k2 = tl.load(Key + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     k3 = tl.load(Key + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     k4 = tl.load(Key + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
-    k_sq = (
-        tl.sum(k0 * k0, axis=0) + tl.sum(k1 * k1, axis=0) + tl.sum(k2 * k2, axis=0)
-        + tl.sum(k3 * k3, axis=0) + tl.sum(k4 * k4, axis=0)
-    )
+    k_sq = tl.sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3 + k4 * k4, axis=0)
     inv_k = tl.rsqrt(k_sq * (1.0 / 2560.0) + EPS_KEY)
 
     q0 = tl.load(Query + row_base + 0 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
@@ -392,48 +389,31 @@ def _ple_gate_norm_5x512(
     q2 = tl.load(Query + row_base + 2 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     q3 = tl.load(Query + row_base + 3 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
     q4 = tl.load(Query + row_base + 4 * 512 + offs, eviction_policy="evict_first" if EVICT else "").to(tl.float32)
-    q_sq = (
-        tl.sum(q0 * q0, axis=0) + tl.sum(q1 * q1, axis=0) + tl.sum(q2 * q2, axis=0)
-        + tl.sum(q3 * q3, axis=0) + tl.sum(q4 * q4, axis=0)
-    )
+    q_sq = tl.sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3 + q4 * q4, axis=0)
     inv_q = tl.rsqrt(q_sq * (1.0 / 2560.0) + EPS_QUERY)
 
-    # Accumulate dot chunk-by-chunk to shrink live ranges and avoid register spilling.
-    dot = tl.sum(
-        (
-            (k0 * inv_k * tl.load(KeyGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
-            * (q0 * inv_q * tl.load(QueryGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
-        ).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    )
-    dot += tl.sum(
-        (
-            (k1 * inv_k * tl.load(KeyGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
-            * (q1 * inv_q * tl.load(QueryGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
-        ).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    )
-    dot += tl.sum(
-        (
-            (k2 * inv_k * tl.load(KeyGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
-            * (q2 * inv_q * tl.load(QueryGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
-        ).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    )
-    dot += tl.sum(
-        (
-            (k3 * inv_k * tl.load(KeyGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
-            * (q3 * inv_q * tl.load(QueryGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
-        ).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    )
-    dot += tl.sum(
-        (
-            (k4 * inv_k * tl.load(KeyGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
-            * (q4 * inv_q * tl.load(QueryGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
-        ).to(tl.bfloat16).to(tl.float32),
-        axis=0,
-    )
+    # Accumulate dot per-lane across the 5 chunks, then do a single CTA reduction.
+    dot_acc = (
+        (k0 * inv_k * tl.load(KeyGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+        * (q0 * inv_q * tl.load(QueryGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16)
+    ).to(tl.bfloat16).to(tl.float32)
+    dot_acc += (
+        (k1 * inv_k * tl.load(KeyGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+        * (q1 * inv_q * tl.load(QueryGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16)
+    ).to(tl.bfloat16).to(tl.float32)
+    dot_acc += (
+        (k2 * inv_k * tl.load(KeyGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+        * (q2 * inv_q * tl.load(QueryGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16)
+    ).to(tl.bfloat16).to(tl.float32)
+    dot_acc += (
+        (k3 * inv_k * tl.load(KeyGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+        * (q3 * inv_q * tl.load(QueryGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16)
+    ).to(tl.bfloat16).to(tl.float32)
+    dot_acc += (
+        (k4 * inv_k * tl.load(KeyGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+        * (q4 * inv_q * tl.load(QueryGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16)
+    ).to(tl.bfloat16).to(tl.float32)
+    dot = tl.sum(dot_acc, axis=0)
     gate_f = (dot.to(tl.bfloat16).to(tl.float32) * _INV_SQRT_2560).to(tl.bfloat16).to(tl.float32)
     is_nan = gate_f != gate_f
     sign = tl.where(gate_f > 0.0, 1.0, tl.where(gate_f < 0.0, -1.0, 0.0))
@@ -449,10 +429,7 @@ def _ple_gate_norm_5x512(
     g2 = (sig_bf16 * tl.load(Value + val_base + 2 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
     g3 = (sig_bf16 * tl.load(Value + val_base + 3 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
     g4 = (sig_bf16 * tl.load(Value + val_base + 4 * 512 + offs).to(tl.bfloat16)).to(tl.bfloat16).to(tl.float32)
-    g_sq = (
-        tl.sum(g0 * g0, axis=0) + tl.sum(g1 * g1, axis=0) + tl.sum(g2 * g2, axis=0)
-        + tl.sum(g3 * g3, axis=0) + tl.sum(g4 * g4, axis=0)
-    )
+    g_sq = tl.sum(g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 + g4 * g4, axis=0)
     inv_g = tl.rsqrt(g_sq * (1.0 / 2560.0) + EPS_CONV)
 
     tl.store(Normalized + row_base + 0 * 512 + offs, (g0 * inv_g * tl.load(ConvGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
@@ -507,11 +484,11 @@ def _ple_combine_output_5x512(
     else:
         u0, u1, u2, u3, u4 = d0, d1, d2, d3, d4
 
-    tl.store(Out + row_base + 0 * 512 + offs, u0)
-    tl.store(Out + row_base + 1 * 512 + offs, u1)
-    tl.store(Out + row_base + 2 * 512 + offs, u2)
-    tl.store(Out + row_base + 3 * 512 + offs, u3)
-    tl.store(Out + row_base + 4 * 512 + offs, u4)
+    tl.store(Out + row_base + 0 * 512 + offs, u0, eviction_policy="evict_first" if EVICT else "")
+    tl.store(Out + row_base + 1 * 512 + offs, u1, eviction_policy="evict_first" if EVICT else "")
+    tl.store(Out + row_base + 2 * 512 + offs, u2, eviction_policy="evict_first" if EVICT else "")
+    tl.store(Out + row_base + 3 * 512 + offs, u3, eviction_policy="evict_first" if EVICT else "")
+    tl.store(Out + row_base + 4 * 512 + offs, u4, eviction_policy="evict_first" if EVICT else "")
 
     if EMIT_NORM:
         f0 = u0.to(tl.float32)
@@ -519,16 +496,13 @@ def _ple_combine_output_5x512(
         f2 = u2.to(tl.float32)
         f3 = u3.to(tl.float32)
         f4 = u4.to(tl.float32)
-        r_sq = (
-            tl.sum(f0 * f0, axis=0) + tl.sum(f1 * f1, axis=0) + tl.sum(f2 * f2, axis=0)
-            + tl.sum(f3 * f3, axis=0) + tl.sum(f4 * f4, axis=0)
-        )
+        r_sq = tl.sum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3 + f4 * f4, axis=0)
         inv_r = tl.rsqrt(r_sq * (1.0 / 2560.0) + EPS_RES)
-        tl.store(NormOut + row_base + 0 * 512 + offs, (f0 * inv_r * tl.load(ResGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16))
-        tl.store(NormOut + row_base + 1 * 512 + offs, (f1 * inv_r * tl.load(ResGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16))
-        tl.store(NormOut + row_base + 2 * 512 + offs, (f2 * inv_r * tl.load(ResGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16))
-        tl.store(NormOut + row_base + 3 * 512 + offs, (f3 * inv_r * tl.load(ResGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16))
-        tl.store(NormOut + row_base + 4 * 512 + offs, (f4 * inv_r * tl.load(ResGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16))
+        tl.store(NormOut + row_base + 0 * 512 + offs, (f0 * inv_r * tl.load(ResGain + stream_base + 0 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+        tl.store(NormOut + row_base + 1 * 512 + offs, (f1 * inv_r * tl.load(ResGain + stream_base + 1 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+        tl.store(NormOut + row_base + 2 * 512 + offs, (f2 * inv_r * tl.load(ResGain + stream_base + 2 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+        tl.store(NormOut + row_base + 3 * 512 + offs, (f3 * inv_r * tl.load(ResGain + stream_base + 3 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
+        tl.store(NormOut + row_base + 4 * 512 + offs, (f4 * inv_r * tl.load(ResGain + stream_base + 4 * 512 + offs)).to(tl.bfloat16), eviction_policy="evict_first" if EVICT else "")
 
 
 class PreparedPLE:

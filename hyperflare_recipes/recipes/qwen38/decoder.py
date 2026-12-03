@@ -255,47 +255,6 @@ class DecoderScratch:
 _PIPELINED_PREFILL_MIN_TOKENS = 4096
 
 
-@triton.autotune(
-    configs=[triton.Config({}, num_warps=4, num_stages=2)],
-    key=[],
-)
-@triton.jit
-def _aux_copy_rows_2560_kernel(SRC, DST, ROWS: tl.constexpr):
-    """Copy ROWS x 2560 BF16 (1280 INT32) rows using a bounded CTA count on the aux stream."""
-    pid = tl.program_id(0)
-    grid = tl.num_programs(0)
-    row = pid
-    while row < ROWS:
-        base = row.to(tl.int64) * 1280
-        for off in tl.static_range(0, 1280, 256):
-            idx = off + tl.arange(0, 256)
-            tl.store(DST + base + idx, tl.load(SRC + base + idx))
-        row += grid
-
-
-@torch.library.custom_op("flare_recipes::qwen38_aux_copy_prefix", mutates_args=("dst",))
-def _aux_copy_prefix(src: torch.Tensor, dst: torch.Tensor, stream_handle: int) -> None:
-    rows = int(src.shape[0])
-    if not src.is_cuda:
-        dst[:rows].copy_(src)
-        return
-    auxiliary = torch.cuda.ExternalStream(int(stream_handle), device=src.device)
-    auxiliary.wait_stream(torch.cuda.current_stream(src.device))
-    with torch.cuda.stream(auxiliary):
-        _aux_copy_rows_2560_kernel.fn[(32,)](
-            src.view(torch.int32),
-            dst.view(torch.int32),
-            ROWS=rows,
-            num_warps=4,
-            num_stages=2,
-        )
-
-
-@_aux_copy_prefix.register_fake
-def _aux_copy_prefix_fake(src: torch.Tensor, dst: torch.Tensor, stream_handle: int) -> None:
-    return None
-
-
 @dataclass(frozen=True)
 class _RowShardLayerOps:
     """Ordered asynchronous DMA collectives for one row-sharded prefill layer."""
@@ -540,6 +499,7 @@ class PreparedDecoder:
         self.shard_rows_a = self.shard_rows_b = None
         self.row_shard_ops = []
         self._row_shard_ctx_gather_0 = self._row_shard_ctx_gather_1 = None
+        self._row_shard_ctx_compact_reduce = None
         self._row_shard_final_res_gather_0 = self._row_shard_final_res_gather_1 = None
         self._row_shard_final_hidden_gather_0 = self._row_shard_final_hidden_gather_1 = None
         self._final_row_reduce = None
@@ -559,7 +519,11 @@ class PreparedDecoder:
             and state.tokens > 1
         )
         self._single_row_residual = (
-            self._single_row_final_mixer
+            scoring is None
+            and isinstance(state, PreparedDecoderState)
+            and state.mode == "prefill"
+            and state.rows == 1
+            and state.tokens > 1
             and not verification
             and residual_output is None
             and layer_outputs is None
@@ -605,19 +569,6 @@ class PreparedDecoder:
                         scratch.hidden[:candidate_shard // 2],
                     )
                 )
-                if self._split_att_rs_1 and scratch.hidden.is_cuda:
-                    half_st = candidate_shard // 2
-                    warmup_triton(
-                        _aux_copy_rows_2560_kernel.fn,
-                        (
-                            scratch.hidden[:half_st].view(torch.int32),
-                            scratch.hidden[:candidate_shard].view(torch.int32),
-                        ),
-                        (32,),
-                        ROWS=half_st,
-                        num_warps=4,
-                        num_stages=2,
-                    )
                 if scratch.hidden.is_cuda:
                     from hyperflare_recipes.components.row_shard_pack import warmup_bf16_routes_gate
 
@@ -1327,6 +1278,25 @@ class PreparedDecoder:
                 session=session, coordinator=self._final_row_coordinator,
                 name=self._final_row_name,
             ).functional(session=session)
+        if (
+            self.row_shard_dma
+            and self.context_capture is not None
+            and self.context_capture.compact
+            and self._row_shard_ctx_compact_reduce is None
+            and self._row_shard_runtime is not None
+        ):
+            from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+            ctx_rows = int(self.context_capture.shape[0])
+            ctx_in = torch.empty(
+                (ctx_rows, 2560), dtype=torch.bfloat16, device=self.scratch.hidden.device
+            )
+            ctx_out = torch.empty_like(ctx_in)
+            self._row_shard_ctx_compact_reduce = PreparedAllReduce(
+                ctx_in, ctx_out, runtime=self._row_shard_runtime,
+                session=session, coordinator=self._final_row_coordinator,
+                name=f"{self._row_shard_name}.ctx_compact_reduce",
+            ).functional(session=session)
         self.ple.functional(session=session)
         if self.final_mixer is not None:
             self.final_mixer.functional(session=session)
@@ -1620,6 +1590,28 @@ class PreparedDecoder:
         p_ag_att_b = first_ops.ag_att_1.start(mixed_b_sh, dependencies=(mixed_a_full,), clone=False)
 
         def _capture_sharded_context(layer_index, shard_a, shard_b, dep):
+            if getattr(self, "_row_shard_ctx_compact_reduce", None) is not None:
+                _, indices, live = capture
+                off_a = self.shard_rows_a[0]
+                off_b = self.shard_rows_b[0]
+                in_a = live & (indices >= off_a) & (indices < off_a + self.shard_tokens)
+                in_b = live & (indices >= off_b) & (indices < off_b + self.shard_tokens)
+                idx_a = (indices - off_a).clamp(0, self.shard_tokens - 1)
+                idx_b = (indices - off_b).clamp(0, self.shard_tokens - 1)
+                local_a = shard_a.index_select(0, idx_a).view(-1, 4, 2560).mean(dim=1)
+                local_b = shard_b.index_select(0, idx_b).view(-1, 4, 2560).mean(dim=1)
+                local_feat = torch.where(
+                    in_a[:, None],
+                    local_a,
+                    torch.where(in_b[:, None], local_b, 0),
+                )
+                gathered_feat = self._row_shard_ctx_compact_reduce(local_feat, dependencies=dep)
+                self.context_capture.write_selected(
+                    capture,
+                    gathered_feat,
+                    self.context_layers.index(layer_index) * 2560,
+                )
+                return (gathered_feat,)
             feat_a_sh = shard_a.view(-1, 4, 2560).mean(dim=1)
             feat_b_sh = shard_b.view(-1, 4, 2560).mean(dim=1)
             feat_a = self._row_shard_ctx_gather_0(feat_a_sh, dependencies=dep)
@@ -1788,17 +1780,21 @@ class PreparedDecoder:
                 ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, out_b_chunks)
                 att_b_sh = torch.empty((self.shard_tokens, 2560), dtype=out_b.dtype, device=out_b.device)
                 p_rs_att_b0 = ops.rs_att_1.start(
-                    out_b_chunks[0].view(half_in, 2560), dependencies=(ffn_full_a,), clone=False
+                    out_b_chunks[0].view(half_in, 2560),
+                    output=att_b_sh[:half_st],
+                    dependencies=(ffn_full_a,),
+                    clone=False,
                 )
-                _aux_copy_prefix(p_rs_att_b0.output, att_b_sh, ops.rs_att_1.stream_handle)
                 p_rs_att_b1 = ops.rs_att_1b.start(
-                    out_b_chunks[1].view(half_in, 2560), dependencies=(ffn_full_a, att_b_sh), clone=False
+                    out_b_chunks[1].view(half_in, 2560),
+                    output=att_b_sh[half_st:],
+                    dependencies=(ffn_full_a,),
+                    clone=False,
                 )
                 moe_a = _run_ffn_full(moe, ops, ffn_full_a)
                 att_b_0 = ops.rs_att_1.finish(p_rs_att_b0, moe_a)
                 att_b_1 = ops.rs_att_1b.finish(p_rs_att_b1, att_b_0)
                 p_rs_mlp_a = ops.rs_mlp_0.start(moe_a, dependencies=(att_b_0, att_b_1), clone=False)
-                att_b_sh[half_st:].copy_(att_b_1)
             else:
                 ffn_full_a = ops.ag_ffn_0.finish(p_ag_ffn_a, out_b)
                 p_rs_att_b = ops.rs_att_1.start(out_b, dependencies=(ffn_full_a,), clone=False)
@@ -2012,10 +2008,14 @@ class PreparedDecoder:
                 if index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
         if not self.sample:
-            self.state.finish_runtime(runtime, None, residual)
+            finish_residual = residual
+            if getattr(self, "_single_row_residual", False) and residual.shape[0] != 1:
+                last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(min=0).long()
+                finish_residual = residual.index_select(0, last_idx)
+            self.state.finish_runtime(runtime, None, finish_residual)
             if self.completion_recorder is not None:
                 self.completion_recorder()
-            return None, None, DecoderAuxiliary(residual, None if capture is None else capture[0]), records
+            return None, None, DecoderAuxiliary(finish_residual, None if capture is None else capture[0]), records
         if getattr(self, "_single_row_final_mixer", False):
             if residual.shape[0] == 1:
                 single_res = residual

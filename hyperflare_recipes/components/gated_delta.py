@@ -440,7 +440,7 @@ class PreparedGDN:
         fused_verify_supported = getattr(gdn_decode, "is_qwen_fused_verify_supported", None)
         use_fused_verify = (
             mode == "decode"
-            and (records is not None or in_place)
+            and (records is not None or in_place or columns == 1)
             and 1 <= columns <= 8
             and state.recurrent.dtype == torch.float32
             and state.recurrent.stride()[1:] == (128 * 128, 128, 1)

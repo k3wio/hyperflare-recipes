@@ -243,14 +243,18 @@ def test_qwen38_row_shard_wavefront_split_rs1_and_qsa_dma_invariants():
             self.transform = transform
             self.stream_handle = 0
 
-        def start(self, src, dependencies=(), clone=True):
+        def start(self, src, output=None, *, dependencies=(), clone=True):
             # Only rs_att_1b may be enqueued behind rs_att_1 on the same aux stream.
             if self.name == "rs_att_1b":
                 assert in_flight == ["rs_att_1"], f"unexpected in-flight before rs_att_1b: {in_flight}"
             else:
                 assert not in_flight, f"DMA overlap violation starting {self.name} while {in_flight} in flight"
             in_flight.append(self.name)
-            return SimpleNamespace(output=self.transform(src))
+            res = self.transform(src)
+            if output is not None:
+                output.copy_(res)
+                return SimpleNamespace(output=output)
+            return SimpleNamespace(output=res)
 
         def finish(self, pending, dep):
             assert in_flight and in_flight[0] == self.name, f"out-of-order finish {self.name} vs {in_flight}"
@@ -268,6 +272,10 @@ def test_qwen38_row_shard_wavefront_split_rs1_and_qsa_dma_invariants():
                 torch.zeros((residual.shape[0], hidden), dtype=torch.bfloat16),
                 torch.zeros((residual.shape[0], 4), dtype=torch.bfloat16),
             )
+
+        def mix_runtime_mxfp8(self, residual, normalized=None):
+            mixed, inj = self.mix_runtime(residual, normalized)
+            return mixed, inj, None, None
 
         def combine_norm_runtime(self, residual, block, injection):
             if self.is_attn and self.call == 1:
@@ -288,7 +296,7 @@ def test_qwen38_row_shard_wavefront_split_rs1_and_qsa_dma_invariants():
             self.idx += 1
             return out
 
-        def project_input_runtime(self, source, *, input_encoded_bases=None):
+        def project_input_runtime(self, source, *, input_encoded_bases=None, precomputed_ba=None):
             i = self.idx
             self.idx += 1
             return (source, i, None, None, None, None)
@@ -315,7 +323,7 @@ def test_qwen38_row_shard_wavefront_split_rs1_and_qsa_dma_invariants():
             return self.outs[stage.idx]
 
     class _FakeMoe:
-        def __call__(self, mixed):
+        def __call__(self, mixed, **kw):
             return torch.zeros_like(mixed)
 
         def route_shard_runtime(self, mixed_sh):

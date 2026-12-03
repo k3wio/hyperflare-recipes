@@ -383,7 +383,21 @@ class PreparedDecoderState:
             pending, positions, history, active = self.token_state.gather(inputs.row_slot_ids[:self.rows],
                 inputs.row_generations[:self.rows], inputs.live_rows)
         device = inputs.token_ids.device
-        gdn = DeltaMetadata.allocate(self.rows, device)
+        # _runtime_metadata unconditionally overwrites 10 of 11 DeltaMetadata fields;
+        # only accepted_tokens (constant 1) requires initialization.
+        gdn = DeltaMetadata(
+            torch.empty((self.rows + 1,), dtype=torch.int32, device=device),
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.bool, device=device),
+            torch.ones((self.rows,), dtype=torch.int32, device=device),
+            torch.empty((self.rows, 1), dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+        )
         block_table = torch.empty((self.rows, inputs.page_tables.shape[1]), dtype=torch.int32, device=device)
         qsa = QSAMetadata(
             block_table,
