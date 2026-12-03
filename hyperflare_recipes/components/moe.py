@@ -369,6 +369,10 @@ class PreparedRoutedExperts:
         from b12x.moe.fused_moe import (
             release_scale_templates, scale_buffers, supports_prequant_mxfp8,
         )
+        try:
+            from b12x.moe.fused_moe import supports_prequant_a4
+        except ImportError:
+            supports_prequant_a4 = None
 
         specs = self.plan.scratch_specs()
         if len(specs) != 1 or specs[0].dtype != torch.uint8:
@@ -376,8 +380,14 @@ class PreparedRoutedExperts:
         self.workspace_nbytes = specs[0].nbytes
         self.scale_inputs, storage = scale_buffers(self.binding)
         self.scale_layouts = tuple((tuple(t.shape), t.stride(), t.dtype) for t in storage)
+        self.hidden_size = int(self.output_layout[0][1])
         self.accepts_prequant_mxfp8 = (
             not self.integrated_routing and supports_prequant_mxfp8(self.plan, self.output_layout[0][0])
+        )
+        self.accepts_prequant_a4 = (
+            not self.integrated_routing
+            and supports_prequant_a4 is not None
+            and bool(supports_prequant_a4(self.plan, self.output_layout[0][0]))
         )
         self.experts.release_weight_views()
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
@@ -386,6 +396,43 @@ class PreparedRoutedExperts:
         self.scratch = self.binding = None
         self.route_inputs = {}
         self.preparation_arena = None
+
+    def a4_quant_shard(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a BF16 row shard [shard_rows, K] into A4-packed (x_q, x_sf)."""
+        from b12x.moe.fused_moe import prepared_moe_a4_quant_out
+
+        if not getattr(self, "accepts_prequant_a4", False):
+            raise RuntimeError("functional experts were not prepared for prequantized A4 prefill")
+        rows = int(source.shape[0])
+        x_q = torch.empty((rows, self.hidden_size // 8), dtype=torch.int32, device=source.device)
+        x_sf = torch.empty((rows, self.hidden_size // 64), dtype=torch.int32, device=source.device)
+        prepared_moe_a4_quant_out(source, x_q, x_sf, self.plan.handle)
+        return x_q, x_sf
+
+    def call_a4_prequant(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute A4 prefill routed experts from pre-quantized (x_q, x_sf)."""
+        from b12x.moe.fused_moe import prepared_moe_a4_prequant_out
+
+        if self.output is not None or not getattr(self, "accepts_prequant_a4", False):
+            raise RuntimeError("call_a4_prequant requires functional experts prepared for A4 prefill")
+        shape, stride, dtype = self.output_layout
+        output = torch.empty_strided(shape, stride, dtype=dtype, device=x_q.device)
+        scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=x_q.device)
+        storage = [
+            torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=x_q.device)
+            for s_shape, s_stride, s_dtype in self.scale_layouts
+        ]
+        prepared_moe_a4_prequant_out(
+            x_q, x_sf, weights, ids, output, scratch, self.scale_inputs, storage,
+            self.plan.handle, True, None, None, None, None, None, False,
+        )
+        return output
 
     def route(self, logits: torch.Tensor, *, image_mask=None, num_valid_tokens=None):
         if self.output is None:

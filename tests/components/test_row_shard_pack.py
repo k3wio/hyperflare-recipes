@@ -11,10 +11,13 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.row_shard_pack import (
+    pack_a4_routes,
     pack_bf16_routes,
     pack_mxfp8_rows,
+    packed_a4_route_columns,
     packed_bf16_route_columns,
     packed_mxfp8_columns,
+    unpack_a4_routes,
     unpack_bf16_routes,
     unpack_mxfp8_to_encoded_bases,
     write_extra_into_packed_mxfp8,
@@ -214,3 +217,51 @@ def test_pack_unpack_mxfp8_and_extra_cuda_bit_exact(rows):
             extra_slice_cols=48,
             extra_col_offset_i32=torch.tensor([0], dtype=torch.int64),
         )
+
+
+def test_packed_a4_route_columns_validation():
+    assert packed_a4_route_columns(2560, 10) == 768
+    for hidden, top_k in ((0, 10), (32, 10), (2560, 0), (2560, 1), (2560, 9)):
+        with pytest.raises(ValueError):
+            packed_a4_route_columns(hidden, top_k)
+
+
+def test_pack_unpack_a4_routes_cpu_bit_exact():
+    gen = torch.Generator(device="cpu").manual_seed(777)
+    rows, hidden, top_k = 37, 2560, 10
+    x_q = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 8), generator=gen, dtype=torch.int32)
+    x_sf = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 64), generator=gen, dtype=torch.int32)
+    ids = torch.randint(0, 512, (rows, top_k), generator=gen, dtype=torch.int32)
+    wts = torch.randn((rows, top_k), generator=gen, dtype=torch.float32)
+
+    packed = pack_a4_routes(x_q, x_sf, ids, wts)
+    assert packed.shape == (rows, 768)
+    assert packed.dtype is torch.bfloat16
+    out_q, out_sf, out_ids, out_wts = unpack_a4_routes(packed, hidden=hidden, top_k=top_k)
+    assert torch.equal(out_q, x_q)
+    assert torch.equal(out_sf, x_sf)
+    assert torch.equal(out_ids, ids)
+    assert torch.equal(out_wts.view(torch.int32), wts.view(torch.int32))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+@pytest.mark.parametrize("rows", [130, 1024, 2048])
+def test_pack_unpack_a4_routes_cuda_bit_exact(rows):
+    dev = torch.device("cuda", 0)
+    gen = torch.Generator(device="cpu").manual_seed(888 + rows)
+    hidden, top_k = 2560, 10
+    x_q = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 8), generator=gen, dtype=torch.int32).to(dev)
+    x_sf = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 64), generator=gen, dtype=torch.int32).to(dev)
+    ids = torch.randint(0, 512, (rows, top_k), generator=gen, dtype=torch.int32).to(dev)
+    wts = torch.randn((rows, top_k), generator=gen, dtype=torch.float32).to(dev)
+
+    packed = pack_a4_routes(x_q, x_sf, ids, wts)
+    assert packed.shape == (rows, 768)
+    out_q, out_sf, out_ids, out_wts = unpack_a4_routes(packed, hidden=hidden, top_k=top_k)
+    assert torch.equal(out_q, x_q)
+    assert torch.equal(out_sf, x_sf)
+    assert torch.equal(out_ids, ids)
+    assert torch.equal(out_wts.view(torch.int32), wts.view(torch.int32))

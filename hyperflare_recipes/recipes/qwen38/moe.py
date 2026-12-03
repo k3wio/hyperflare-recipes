@@ -47,22 +47,50 @@ class SharedExpertWeights:
         )
 
 
-@weight_container(('router', 'experts', 'shared'))
+    @classmethod
+    def load_replicated(
+        cls,
+        loader: QwenWeightLoader,
+        layer: int,
+        *,
+        gate: torch.Tensor | None = None,
+    ) -> SharedExpertWeights:
+        """Load full unsharded [640] shared expert weights for row-local prefill execution."""
+        if type(layer) is not int or not 0 <= layer < 48:
+            raise ValueError("decoder layer must be an integer in [0, 48)")
+        prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
+        full = (0, 640)
+        return cls(
+            loader.load_linear_group(tuple(f"{prefix}.shared_expert.{name}" for name in ("gate_proj", "up_proj")),
+                                    row_ranges=(full, full)),
+            loader.load_linear(f"{prefix}.shared_expert.down_proj", columns=full),
+            loader.load_tensor(f"{prefix}.shared_expert_gate.weight") if gate is None else gate,
+        )
+
+
+@weight_container(('router', 'experts', 'shared', 'shared_replicated'))
 @dataclass(frozen=True)
 class QwenMoeWeights:
     router: torch.Tensor
     experts: fused_moe.PreparedExperts
     shared: SharedExpertWeights
     experts_a4_prefill: bool = False
+    shared_replicated: SharedExpertWeights | None = None
 
     @classmethod
     def load(cls, loader: QwenWeightLoader, layer: int, *, scale_scratch=None) -> QwenMoeWeights:
         shared = SharedExpertWeights.load(loader, layer)
+        shared_replicated = (
+            SharedExpertWeights.load_replicated(loader, layer, gate=shared.gate)
+            if layer >= 1 and loader.shard.world_size > 1 and loader.force_moe_decode_a16
+            else None
+        )
         return cls(
             loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight"),
             loader.load_experts(layer, scale_scratch=scale_scratch),
             shared,
             experts_a4_prefill=loader.force_moe_decode_a16,
+            shared_replicated=shared_replicated,
         )
 
 
@@ -247,6 +275,34 @@ class PreparedQwenMoe:
         self.can_split_output = not getattr(self.experts, "reduces_into_shared", False)
         self._experts_accept_prequant = False
         tokens = int(source.shape[0])
+        plan_q = getattr(self.experts.plan, "query", None)
+        if plan_q is None and hasattr(self.experts.plan, "children"):
+            child = self.experts.plan.children.get(tokens)
+            plan_q = None if child is None else getattr(child, "query", None)
+        controls = {} if plan_q is None else getattr(plan_q, "controls", {})
+        experts_impl = getattr(weights.experts, "_impl", None)
+        self.supports_row_shard_a4 = bool(
+            prefill
+            and weights.experts_a4_prefill
+            and weights.shared_replicated is not None
+            and self.router_tokens < tokens
+            and bool(controls.get("w4a16_a4_prefill_enabled", False))
+            and int(controls.get("w4a16_a4_prefill_terms", 1)) == 1
+            and experts_impl is not None
+            and getattr(experts_impl, "a4_prefill_scales", False)
+            and getattr(experts_impl, "a1_gscale", None) is not None
+        )
+        self.local_shared = (
+            PreparedSharedExpert(
+                router_source,
+                weights.shared_replicated,
+                session=session,
+                name=f"{name}.local_shared",
+                projection_workspace=projection_workspace,
+            )
+            if self.supports_row_shard_a4
+            else None
+        )
 
         def finalize_prequant():
             try:
@@ -255,6 +311,13 @@ class PreparedQwenMoe:
                 return
             if not getattr(self.experts, "integrated_routing", False) and hasattr(self.experts, "plan"):
                 self._experts_accept_prequant = bool(supports_prequant_mxfp8(self.experts.plan, tokens))
+            if self.supports_row_shard_a4:
+                from b12x.moe.fused_moe import supports_prequant_a4
+
+                if not supports_prequant_a4(self.experts.plan, tokens):
+                    raise RuntimeError(
+                        f"{name}: row-sharded A4 prefill prepared without prequant A4 expert support"
+                    )
 
         register_finalizer(session, finalize_prequant)
         self.concurrent_shared = None
@@ -277,6 +340,8 @@ class PreparedQwenMoe:
             self.shared.functional(session=session)
         else:
             self.concurrent_shared.functional(session=session)
+        if self.local_shared is not None:
+            self.local_shared.functional(session=session)
         self.source = self.scratch = self.router_logits = self.router = None
         self.routed_output = self.output = None
         return self
@@ -288,6 +353,27 @@ class PreparedQwenMoe:
     def gate_shard_runtime(self, source: torch.Tensor) -> torch.Tensor:
         """Project the scalar shared-expert gate logit for a row-sharded token slice."""
         return self.shared.gate_projection(source)
+
+    def a4_quant_shard_runtime(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a row-sharded BF16 token slice into A4-packed (x_q, x_sf)."""
+        return self.experts.a4_quant_shard(source)
+
+    def local_shared_runtime(self, source: torch.Tensor) -> torch.Tensor:
+        """Run the replicated full-width shared expert on a row-sharded token slice."""
+        if self.local_shared is None:
+            raise RuntimeError("local_shared_runtime requires prepared replicated shared expert")
+        projected, gate = self.local_shared.project_runtime(source)
+        return self.local_shared.finish_runtime(projected, gate)
+
+    def run_gathered_a4_runtime(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        route_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute routed experts from gathered A4-packed (x_q, x_sf) and routes (no shared expert)."""
+        return self.experts.call_a4_prequant(x_q, x_sf, route_ids, route_weights)
 
     def run_gathered_runtime(self, source: torch.Tensor, route_ids: torch.Tensor,
                              route_weights: torch.Tensor, *,

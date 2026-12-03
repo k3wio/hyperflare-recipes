@@ -774,3 +774,290 @@ def warmup_mxfp8_pack(
             TOTAL_I32=total_i32,
             num_warps=4,
         )
+
+
+def packed_a4_route_columns(hidden: int, top_k: int) -> int:
+    """Return 64B-aligned BF16 column count for [x_q | x_sf | ids | weights] (A4 terms == 1).
+
+    For Qwen3.8 (hidden=2560, top_k=10):
+      x_q      = 1280 B (320 int32)
+      x_sf     =  160 B ( 40 int32)
+      ids      =   40 B ( 10 int32)
+      weights  =   40 B ( 10 int32)
+      total    = 1520 B -> 64B-aligned 1536 B = 768 BF16 columns (384 int32).
+    """
+    if type(hidden) is not int or hidden <= 0 or hidden % 64 != 0:
+        raise ValueError("packed A4 route rows require positive hidden size divisible by 64")
+    if type(top_k) is not int or top_k <= 0 or (top_k * 8) % PACKED_ROW_ALIGN_BYTES != 0:
+        raise ValueError("packed A4 route rows require positive even top_k aligned to 16 bytes")
+    raw_bytes = (hidden // 2) + (hidden // 16) + 8 * top_k
+    align_bytes = PACKED_GATE_ALIGN_BF16 * 2
+    padded_bytes = ((raw_bytes + align_bytes - 1) // align_bytes) * align_bytes
+    return padded_bytes // 2
+
+
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
+@triton.jit
+def _pack_a4_routes_kernel(
+    X_Q,
+    X_SF,
+    IDS,
+    WEIGHTS,
+    OUT,
+    Q_I32: tl.constexpr,
+    Q_POW2: tl.constexpr,
+    SF_I32: tl.constexpr,
+    SF_POW2: tl.constexpr,
+    K: tl.constexpr,
+    K_POW2: tl.constexpr,
+    TOTAL_I32: tl.constexpr,
+):
+    """Pack row-local A4 x_q, x_sf, INT32 expert IDs, and FP32 route weights into one row."""
+    row = tl.program_id(0).to(tl.int64)
+    out_row = OUT + row * TOTAL_I32
+    q_idx = tl.arange(0, Q_POW2)
+    q_mask = q_idx < Q_I32
+    tl.store(
+        out_row + q_idx,
+        tl.load(X_Q + row * Q_I32 + q_idx, mask=q_mask, eviction_policy="evict_first"),
+        mask=q_mask,
+        eviction_policy="evict_first",
+    )
+    sf_idx = tl.arange(0, SF_POW2)
+    sf_mask = sf_idx < SF_I32
+    tl.store(
+        out_row + Q_I32 + sf_idx,
+        tl.load(X_SF + row * SF_I32 + sf_idx, mask=sf_mask, eviction_policy="evict_first"),
+        mask=sf_mask,
+        eviction_policy="evict_first",
+    )
+    k_idx = tl.arange(0, K_POW2)
+    k_mask = k_idx < K
+    tl.store(
+        out_row + Q_I32 + SF_I32 + k_idx,
+        tl.load(IDS + row * K + k_idx, mask=k_mask, eviction_policy="evict_first"),
+        mask=k_mask,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        out_row + Q_I32 + SF_I32 + K + k_idx,
+        tl.load(WEIGHTS + row * K + k_idx, mask=k_mask, eviction_policy="evict_first"),
+        mask=k_mask,
+        eviction_policy="evict_first",
+    )
+
+
+@triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
+@triton.jit
+def _unpack_a4_routes_kernel(
+    PACKED,
+    X_Q,
+    X_SF,
+    IDS,
+    WEIGHTS,
+    Q_I32: tl.constexpr,
+    Q_POW2: tl.constexpr,
+    SF_I32: tl.constexpr,
+    SF_POW2: tl.constexpr,
+    K: tl.constexpr,
+    K_POW2: tl.constexpr,
+    TOTAL_I32: tl.constexpr,
+):
+    """Unpack gathered A4+route rows into contiguous x_q, x_sf, expert IDs, and route weights."""
+    row = tl.program_id(0).to(tl.int64)
+    in_row = PACKED + row * TOTAL_I32
+    q_idx = tl.arange(0, Q_POW2)
+    q_mask = q_idx < Q_I32
+    tl.store(
+        X_Q + row * Q_I32 + q_idx,
+        tl.load(in_row + q_idx, mask=q_mask, eviction_policy="evict_first"),
+        mask=q_mask,
+    )
+    sf_idx = tl.arange(0, SF_POW2)
+    sf_mask = sf_idx < SF_I32
+    tl.store(
+        X_SF + row * SF_I32 + sf_idx,
+        tl.load(in_row + Q_I32 + sf_idx, mask=sf_mask, eviction_policy="evict_first"),
+        mask=sf_mask,
+    )
+    k_idx = tl.arange(0, K_POW2)
+    k_mask = k_idx < K
+    tl.store(
+        IDS + row * K + k_idx,
+        tl.load(in_row + Q_I32 + SF_I32 + k_idx, mask=k_mask, eviction_policy="evict_first"),
+        mask=k_mask,
+    )
+    tl.store(
+        WEIGHTS + row * K + k_idx,
+        tl.load(in_row + Q_I32 + SF_I32 + K + k_idx, mask=k_mask, eviction_policy="evict_first"),
+        mask=k_mask,
+    )
+
+
+def pack_a4_routes(
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Pack [rows, K//8] x_q, [rows, K//64] x_sf, INT32 ids, and FP32 weights into contiguous BF16."""
+    if x_q.ndim != 2 or x_q.dtype is not torch.int32 or not x_q.is_contiguous():
+        raise ValueError("pack_a4_routes requires contiguous 2D int32 x_q")
+    rows, q_i32 = int(x_q.shape[0]), int(x_q.shape[1])
+    hidden = q_i32 * 8
+    sf_i32 = hidden // 64
+    if (
+        x_sf.shape != (rows, sf_i32)
+        or x_sf.dtype is not torch.int32
+        or not x_sf.is_contiguous()
+        or x_sf.device != x_q.device
+    ):
+        raise ValueError(f"pack_a4_routes requires contiguous int32 [{rows}, {sf_i32}] x_sf")
+    if (
+        route_ids.ndim != 2
+        or route_ids.shape[0] != rows
+        or route_ids.dtype is not torch.int32
+        or not route_ids.is_contiguous()
+        or route_ids.device != x_q.device
+    ):
+        raise ValueError("pack_a4_routes requires contiguous int32 [rows, top_k] route_ids")
+    top_k = int(route_ids.shape[1])
+    if (
+        route_weights.shape != (rows, top_k)
+        or route_weights.dtype is not torch.float32
+        or not route_weights.is_contiguous()
+        or route_weights.device != x_q.device
+    ):
+        raise ValueError("pack_a4_routes requires contiguous float32 [rows, top_k] route_weights")
+    total_bf16_cols = packed_a4_route_columns(hidden, top_k)
+    total_i32 = total_bf16_cols // 2
+    if not x_q.is_cuda:
+        out_i32 = torch.zeros((rows, total_i32), dtype=torch.int32, device=x_q.device)
+        out_i32[:, :q_i32].copy_(x_q)
+        out_i32[:, q_i32 : q_i32 + sf_i32].copy_(x_sf)
+        out_i32[:, q_i32 + sf_i32 : q_i32 + sf_i32 + top_k].copy_(route_ids)
+        out_i32[:, q_i32 + sf_i32 + top_k : q_i32 + sf_i32 + 2 * top_k].copy_(route_weights.view(torch.int32))
+        return out_i32.view(torch.bfloat16)
+
+    out = torch.empty((rows, total_bf16_cols), dtype=torch.bfloat16, device=x_q.device)
+    torch.library.wrap_triton(_pack_a4_routes_kernel)[(rows,)](
+        x_q,
+        x_sf,
+        route_ids,
+        route_weights.view(torch.int32),
+        out.view(torch.int32),
+        q_i32,
+        triton.next_power_of_2(q_i32),
+        sf_i32,
+        triton.next_power_of_2(sf_i32),
+        top_k,
+        triton.next_power_of_2(top_k),
+        total_i32,
+    )
+    return out
+
+
+def unpack_a4_routes(
+    packed: torch.Tensor,
+    *,
+    hidden: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Unpack gathered [rows, total_bf16_cols] BF16 rows into (x_q, x_sf, route_ids, route_weights)."""
+    total_bf16_cols = packed_a4_route_columns(hidden, top_k)
+    if (
+        packed.ndim != 2
+        or packed.shape[1] != total_bf16_cols
+        or packed.dtype is not torch.bfloat16
+        or not packed.is_contiguous()
+    ):
+        raise ValueError(f"unpack_a4_routes requires contiguous BF16 [rows, {total_bf16_cols}]")
+    rows = int(packed.shape[0])
+    q_i32 = hidden // 8
+    sf_i32 = hidden // 64
+    total_i32 = total_bf16_cols // 2
+    if not packed.is_cuda:
+        in_i32 = packed.view(torch.int32)
+        x_q = in_i32[:, :q_i32].contiguous()
+        x_sf = in_i32[:, q_i32 : q_i32 + sf_i32].contiguous()
+        ids = in_i32[:, q_i32 + sf_i32 : q_i32 + sf_i32 + top_k].contiguous()
+        wts = in_i32[:, q_i32 + sf_i32 + top_k : q_i32 + sf_i32 + 2 * top_k].contiguous().view(torch.float32)
+        return x_q, x_sf, ids, wts
+
+    x_q = torch.empty((rows, q_i32), dtype=torch.int32, device=packed.device)
+    x_sf = torch.empty((rows, sf_i32), dtype=torch.int32, device=packed.device)
+    ids = torch.empty((rows, top_k), dtype=torch.int32, device=packed.device)
+    wts = torch.empty((rows, top_k), dtype=torch.float32, device=packed.device)
+    torch.library.wrap_triton(_unpack_a4_routes_kernel)[(rows,)](
+        packed.view(torch.int32),
+        x_q,
+        x_sf,
+        ids,
+        wts.view(torch.int32),
+        q_i32,
+        triton.next_power_of_2(q_i32),
+        sf_i32,
+        triton.next_power_of_2(sf_i32),
+        top_k,
+        triton.next_power_of_2(top_k),
+        total_i32,
+    )
+    return x_q, x_sf, ids, wts
+
+
+def warmup_a4_route_pack(
+    rows_sh: int,
+    rows_full: int,
+    *,
+    hidden: int,
+    top_k: int,
+    device: torch.device,
+) -> None:
+    """Pre-warm A4 route pack/unpack Triton kernels before CUDA graph capture."""
+    from ignition.preparation.triton import warmup_triton
+
+    total_bf16_cols = packed_a4_route_columns(hidden, top_k)
+    q_i32 = hidden // 8
+    sf_i32 = hidden // 64
+    total_i32 = total_bf16_cols // 2
+    q_pow2 = triton.next_power_of_2(q_i32)
+    sf_pow2 = triton.next_power_of_2(sf_i32)
+    k_pow2 = triton.next_power_of_2(top_k)
+
+    xq_sh = torch.empty((rows_sh, q_i32), dtype=torch.int32, device=device)
+    xsf_sh = torch.empty((rows_sh, sf_i32), dtype=torch.int32, device=device)
+    ids_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
+    wts_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
+    packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=device)
+    warmup_triton(
+        _pack_a4_routes_kernel.fn,
+        (xq_sh, xsf_sh, ids_sh, wts_sh, packed_sh),
+        (rows_sh,),
+        Q_I32=q_i32,
+        Q_POW2=q_pow2,
+        SF_I32=sf_i32,
+        SF_POW2=sf_pow2,
+        K=top_k,
+        K_POW2=k_pow2,
+        TOTAL_I32=total_i32,
+        num_warps=4,
+    )
+
+    packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=device)
+    xq_full = torch.empty((rows_full, q_i32), dtype=torch.int32, device=device)
+    xsf_full = torch.empty((rows_full, sf_i32), dtype=torch.int32, device=device)
+    ids_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
+    wts_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
+    warmup_triton(
+        _unpack_a4_routes_kernel.fn,
+        (packed_full, xq_full, xsf_full, ids_full, wts_full),
+        (rows_full,),
+        Q_I32=q_i32,
+        Q_POW2=q_pow2,
+        SF_I32=sf_i32,
+        SF_POW2=sf_pow2,
+        K=top_k,
+        K_POW2=k_pow2,
+        TOTAL_I32=total_i32,
+        num_warps=4,
+    )
