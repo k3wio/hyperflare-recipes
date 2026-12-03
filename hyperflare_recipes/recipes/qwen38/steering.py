@@ -104,7 +104,13 @@ class SteeringSidecar:
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor,
+    steering: LayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    in_place: bool = False,
 ) -> torch.Tensor:
     """Apply scaled rank-2 subspace removal to replicated attention output."""
-    return project_subspace_steering(output, steering.basis, steering.strength, token_scale)
+    return project_subspace_steering(
+        output, steering.basis, steering.strength, token_scale, in_place=in_place
+    )

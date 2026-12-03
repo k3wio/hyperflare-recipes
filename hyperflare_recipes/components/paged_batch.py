@@ -262,7 +262,7 @@ class Metadata:
                     out_live_counts,
                     out_rotary_positions,
                 )
-                return cls(
+                packed_seams = cls(
                     out_token_ids,
                     out_sample_indices,
                     out_query_start_loc,
@@ -277,6 +277,14 @@ class Metadata:
                     query_capacity,
                     rotary_positions=out_rotary_positions,
                 )
+                if steering_scales is not None:
+                    packed_seams = replace(
+                        packed_seams,
+                        steering_scale=gather_token_steering_scale(
+                            steering_scales, out_requests, out_positions >= 0
+                        ),
+                    )
+                return packed_seams
         offsets = torch.arange(token_capacity, device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths

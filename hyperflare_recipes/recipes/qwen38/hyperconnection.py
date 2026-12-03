@@ -191,7 +191,7 @@ class PreparedHyperconnection:
             down_output,
             session=session,
             name=f"{name}.down",
-            consumer_pdl=bool(down_consumer_pdl and is_sm120 and self.tokens <= 16),
+            consumer_pdl=bool(down_consumer_pdl and is_sm120 and self.tokens <= 32),
             epilogue_scaled_silu_cols=self.lowrank if self.down_fuses_scaled_silu else 0,
             epilogue_scaled_silu_scale=0.25,
         )

@@ -1041,6 +1041,7 @@ class PreparedDecoder:
         else:
             self.final_mixer = None
         if self.use_fused_gr_allreduce:
+            allow_pdl = int(layer_scratch.residual.shape[0]) <= 32
             for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
                 if mlp_hc is None:
                     self.fused_reductions.append((None, None))
@@ -1060,7 +1061,7 @@ class PreparedDecoder:
                     has_addend=False,
                     steering_basis=layer_steering.basis if has_layer_steering else None,
                     steering_strength=layer_steering.strength if has_layer_steering else 0.0,
-                    release_dependents=True,
+                    release_dependents=allow_pdl,
                 )
                 emit_mlp_norm = index != 0 and (emit_final_mlp_norm or index + 1 < len(self.layers))
                 following = (
@@ -1078,7 +1079,7 @@ class PreparedDecoder:
                     zero_centered=False,
                     emit_norm=emit_mlp_norm,
                     has_addend=getattr(moe, "can_split_output", False),
-                    release_dependents=emit_mlp_norm,
+                    release_dependents=(allow_pdl and emit_mlp_norm),
                 )
                 self.fused_reductions.append((attn_fused, mlp_fused))
         else:
@@ -1220,6 +1221,11 @@ class PreparedDecoder:
         if getattr(self, "last_layer_cache_only", False) and (len(self.layers) - 1) in draft_config.target_layers:
             raise ValueError("cache-only final layer cannot be a draft context tap")
         self.context_layers = draft_config.target_layers
+        for layer_index in self.context_layers:
+            if layer_index < len(self.fused_reductions):
+                mlp_fused = self.fused_reductions[layer_index][1]
+                if mlp_fused is not None:
+                    mlp_fused.release_dependents = False
         self.context_capture = PreparedContextCapture(metadata,
             2560 * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)
@@ -1442,7 +1448,7 @@ class PreparedDecoder:
             p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
             layer_steering = None if steering is None else steering.layers.get(index)
             if layer_steering is not None:
-                att_a = steer_attention(att_a, layer_steering, token_scale[:h])
+                att_a = steer_attention(att_a, layer_steering, token_scale[:h], in_place=True)
             res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
             mixed_a, mlp_inj_a, mlp_av_a, mlp_as_a = mlp_hc.mix_runtime_mxfp8(res_a, norm_a)
             mlp_enc_a = None if mlp_av_a is None else make_mxfp8_encoded_bases(mlp_av_a, mlp_as_a)
@@ -1451,7 +1457,7 @@ class PreparedDecoder:
 
             p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
             if layer_steering is not None:
-                att_b = steer_attention(att_b, layer_steering, token_scale[h:])
+                att_b = steer_attention(att_b, layer_steering, token_scale[h:], in_place=True)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
             mixed_b, mlp_inj_b, mlp_av_b, mlp_as_b = mlp_hc.mix_runtime_mxfp8(res_b, norm_b)
             mlp_enc_b = None if mlp_av_b is None else make_mxfp8_encoded_bases(mlp_av_b, mlp_as_b)
@@ -1522,7 +1528,7 @@ class PreparedDecoder:
         p_att_b = cr_att_1.start(out_b, dependencies=(att_a,))
         layer0_steering = None if steering is None else steering.layers.get(0)
         if layer0_steering is not None:
-            att_a = steer_attention(att_a, layer0_steering, token_scale[:h])
+            att_a = steer_attention(att_a, layer0_steering, token_scale[:h], in_place=True)
         res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a, attn_inj_a)
         mixed_a, mlp_inj_a, mlp_av_a, mlp_as_a = mlp_hc.mix_runtime_mxfp8(res_a, norm_a)
         mlp_enc_a = None if mlp_av_a is None else make_mxfp8_encoded_bases(mlp_av_a, mlp_as_a)
@@ -1530,7 +1536,7 @@ class PreparedDecoder:
         att_b = cr_att_1.finish(p_att_b, moe_a)
         p_mlp_a = cr_mlp_0.start(moe_a, dependencies=(att_b,))
         if layer0_steering is not None:
-            att_b = steer_attention(att_b, layer0_steering, token_scale[h:])
+            att_b = steer_attention(att_b, layer0_steering, token_scale[h:], in_place=True)
         res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b, attn_inj_b)
         mixed_b, mlp_inj_b, mlp_av_b, mlp_as_b = mlp_hc.mix_runtime_mxfp8(res_b, norm_b)
         mlp_enc_b = None if mlp_av_b is None else make_mxfp8_encoded_bases(mlp_av_b, mlp_as_b)
@@ -1738,7 +1744,7 @@ class PreparedDecoder:
                 proj_b = attention.project_input_runtime(src_b, input_encoded_bases=enc_b, precomputed_ba=ba_b)
                 att_a_sh = ops.rs_att_0.finish(p_rs_att_a, proj_b[0])
                 if layer_steering is not None:
-                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a, in_place=True)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
                 ffn_pack_a, mlp_inj_a, shared_src_a = _prep_ffn_shard(mlp_hc, moe, ops, res_a, norm_a)
                 p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_a_sh,), clone=False)
@@ -1752,7 +1758,7 @@ class PreparedDecoder:
                 # Zero DMA in flight during QSA row-split AllGather.
                 gathered_b = attention.gather_row_runtime(stage_b, gather_dependencies=(att_a_sh,))
                 if layer_steering is not None:
-                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a, in_place=True)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
                 ffn_pack_a, mlp_inj_a, shared_src_a = _prep_ffn_shard(mlp_hc, moe, ops, res_a, norm_a)
                 p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(gathered_b,), clone=False)
@@ -1766,7 +1772,7 @@ class PreparedDecoder:
                 )
                 att_a_sh = ops.rs_att_0.finish(p_rs_att_a, out_b)
                 if layer_steering is not None:
-                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a)
+                    att_a_sh = steer_attention(att_a_sh, layer_steering, token_scale_a, in_place=True)
                 res_a, norm_a = attn_hc.combine_norm_runtime(res_a, att_a_sh, attn_inj_a)
                 ffn_pack_a, mlp_inj_a, shared_src_a = _prep_ffn_shard(mlp_hc, moe, ops, res_a, norm_a)
                 p_ag_ffn_a = ops.ag_ffn_0.start(ffn_pack_a, dependencies=(att_a_sh,), clone=False)
@@ -1802,7 +1808,7 @@ class PreparedDecoder:
 
             # Step 6: Half-B steering + FFN shard prep overlaps rs_mlp_0.
             if layer_steering is not None:
-                att_b_sh = steer_attention(att_b_sh, layer_steering, token_scale_b)
+                att_b_sh = steer_attention(att_b_sh, layer_steering, token_scale_b, in_place=True)
             res_b, norm_b = attn_hc.combine_norm_runtime(res_b, att_b_sh, attn_inj_b)
             ffn_pack_b, mlp_inj_b, shared_src_b = _prep_ffn_shard(mlp_hc, moe, ops, res_b, norm_b)
             mlp_a_sh = ops.rs_mlp_0.finish(p_rs_mlp_a, ffn_pack_b)
@@ -1950,7 +1956,7 @@ class PreparedDecoder:
                         block = self.reductions[index][0](block)
                     layer_steering = None if steering is None else steering.layers.get(index)
                     if layer_steering is not None:
-                        block = steer_attention(block, layer_steering, token_scale)
+                        block = steer_attention(block, layer_steering, token_scale, in_place=True)
                     residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                 mixed, injection, mlp_av, mlp_as = mlp_hc.mix_runtime_mxfp8(residual, normalized)
                 mlp_enc = None if mlp_av is None else make_mxfp8_encoded_bases(mlp_av, mlp_as)
