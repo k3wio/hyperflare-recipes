@@ -247,6 +247,125 @@ def test_prepared_hyperconnection_mix_runtime_mxfp8_skips_scaled_silu_when_fused
     assert seen == [((rows, lowrank), (336, 1), True)]
 
 
+def test_prepared_hyperconnection_down_fuses_scaled_silu_and_pdl_gating(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16, row_stride=None):
+            self.shape = shape
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+            self._row_stride = shape[-1] if row_stride is None else row_stride
+
+        def stride(self, dim=None):
+            if dim is None:
+                return (self._row_stride, 1) if len(self.shape) == 2 else (1,)
+            return 1 if dim == 1 else self._row_stride
+
+        def __getitem__(self, _item):
+            return self
+
+    seen_down = []
+    seen_gate = []
+    seen_ops = []
+
+    class _FakeUnquantizedProjection:
+        def __init__(self, _inp, _w, _out, **kw):
+            seen_down.append(kw)
+
+    class _FakeGate:
+        fuses_scaled_silu = False
+
+        def __init__(self, source, *_args, **kw):
+            seen_gate.append((source, kw))
+
+    monkeypatch.setattr(hc_mod, "UnquantizedProjection", _FakeUnquantizedProjection)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnectionGate", _FakeGate)
+    monkeypatch.setattr(hc_mod, "normalization_gain", lambda _m: _FakeCudaTensor((10240,), torch.float32))
+    monkeypatch.setattr(hc_mod, "packed_down_projection", lambda _m: _FakeCudaTensor((336, 10240)))
+    monkeypatch.setattr(hc_mod, "declare", lambda _s, reqs: None)
+    monkeypatch.setattr(hc_mod, "register_finalizer", lambda _s, _fn: None)
+    monkeypatch.setattr(
+        hc_mod.hc,
+        "plan",
+        lambda _caps, invocation: (
+            seen_ops.append(invocation["operation"])
+            or SimpleNamespace(request=lambda **_kw: SimpleNamespace())
+        ),
+    )
+
+    def _run_case(tokens, *, capability=(12, 0), down_consumer_pdl=True):
+        seen_down.clear()
+        seen_gate.clear()
+        seen_ops.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: capability)
+        proj_down = _FakeCudaTensor((tokens, 320), row_stride=336)
+        bottleneck = _FakeCudaTensor((tokens, 320))
+        scratch = SimpleNamespace(
+            normalized=_FakeCudaTensor((tokens, 10240)),
+            bottleneck=bottleneck,
+            projected_down=proj_down,
+            down_and_injection=_FakeCudaTensor((tokens, 336)),
+            injection_logits=_FakeCudaTensor((tokens, 4)),
+            block_input=_FakeCudaTensor((tokens, 2560)),
+            gate_workspace=_FakeCudaTensor((tokens, 10240)),
+            gate_logits=None,
+            priming_arguments=lambda *_a: {
+                "grouped_rmsnorm": (),
+                "scaled_silu": (),
+                "combine": (),
+            },
+        )
+        module = SimpleNamespace(
+            hc_count=4,
+            hidden_size=2560,
+            hc_norm=SimpleNamespace(eps=1e-6),
+            input_mix_weight_down=SimpleNamespace(weight=_FakeCudaTensor((320, 10240))),
+            input_mix_weight_up=SimpleNamespace(weight=_FakeCudaTensor((10240, 320))),
+            block_inject_weight=_FakeCudaTensor((4, 10240)),
+        )
+        inst = hc_mod.PreparedHyperconnection(
+            module,
+            scratch,
+            priming_state=_FakeCudaTensor((tokens, 10240)),
+            session=SimpleNamespace(),
+            name="layer0.mlp_hc",
+            down_consumer_pdl=down_consumer_pdl,
+        )
+        return inst, seen_down[-1], seen_gate[-1], list(seen_ops), proj_down, bottleneck
+
+    # SM120 M=1: consumer_pdl=True, down_fuses_scaled_silu=False (M=1 uses triton_m1_gemv)
+    inst, down_kw, (g_src, _), ops, _pd, bn = _run_case(1)
+    assert inst.down_fuses_scaled_silu is False
+    assert down_kw["consumer_pdl"] is True
+    assert down_kw["epilogue_scaled_silu_cols"] == 0
+    assert g_src is bn and "scaled_silu" in ops
+
+    # SM120 M=8: both consumer_pdl=True and down_fuses_scaled_silu=True
+    inst, down_kw, (g_src, _), ops, pd, _bn = _run_case(8)
+    assert inst.down_fuses_scaled_silu is True
+    assert down_kw["consumer_pdl"] is True
+    assert down_kw["epilogue_scaled_silu_cols"] == 320
+    assert down_kw["epilogue_scaled_silu_scale"] == 0.25
+    assert g_src is pd and "scaled_silu" not in ops
+
+    # SM120 M=32: down_fuses_scaled_silu=True, consumer_pdl=False (avoids M=32 cluster spill)
+    inst, down_kw, (g_src, _), ops, pd, _bn = _run_case(32)
+    assert inst.down_fuses_scaled_silu is True
+    assert down_kw["consumer_pdl"] is False
+    assert down_kw["epilogue_scaled_silu_cols"] == 320
+    assert g_src is pd and "scaled_silu" not in ops
+
+    # SM120 M=64 and non-SM120 M=8: both disabled
+    inst, down_kw, (g_src, _), ops, _pd, bn = _run_case(64)
+    assert inst.down_fuses_scaled_silu is False and down_kw["consumer_pdl"] is False
+    assert g_src is bn and "scaled_silu" in ops
+
+    inst, down_kw, (g_src, _), ops, _pd, bn = _run_case(8, capability=(10, 3))
+    assert inst.down_fuses_scaled_silu is False and down_kw["consumer_pdl"] is False
+    assert g_src is bn and "scaled_silu" in ops
+
+
 def test_qwen_moe_split_output_matches_combined_and_guards_reduces_into_shared():
     torch.manual_seed(0)
     tokens, hidden = 8, 2560

@@ -721,7 +721,8 @@ class PreparedDecoder:
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, hc_scratch,
                 priming_state=hc_res, session=session, name=f"{prefix}.attn_hc",
                 runtime=runtime, coordinator=coordinator,
-                emit_mxfp8=(not layer_row_shard and getattr(attention, "accepts_input_encoded", False)))
+                emit_mxfp8=(not layer_row_shard and getattr(attention, "accepts_input_encoded", False)),
+                down_consumer_pdl=bool(self.use_fused_gr_allreduce and index >= 2))
             if is_last_cache_only:
                 mlp_hc = None
                 moe = None
@@ -735,7 +736,8 @@ class PreparedDecoder:
                 mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, hc_scratch,
                     priming_state=hc_res, session=session, name=f"{prefix}.mlp_hc",
                     runtime=runtime, coordinator=coordinator,
-                    emit_mxfp8=(not layer_row_shard and getattr(moe, "accepts_input_encoded", False)))
+                    emit_mxfp8=(not layer_row_shard and getattr(moe, "accepts_input_encoded", False)),
+                    down_consumer_pdl=bool(self.use_fused_gr_allreduce))
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if layer_row_shard:
                 from hyperflare_recipes.components.collectives import (
@@ -875,6 +877,7 @@ class PreparedDecoder:
             layer1_hc = self.layers[1][0]
             if hasattr(self.ple, "prepare_residual_norm") and hasattr(layer1_hc, "norm_gain"):
                 self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
+        emit_final_mlp_norm = self.sample and not self._single_row_final_mixer
         if self.sample:
             if self._single_row_final_mixer:
                 final_hc_scratch = replace(scratch.hyperconnection.rows(1), block_input=scratch.hidden[:1])
@@ -894,10 +897,10 @@ class PreparedDecoder:
             self.final_mixer = PreparedHyperconnection(
                 language.hyper_connection_mixer, final_hc_scratch, priming_state=final_priming_res,
                 session=session, name=f"{name}.final_mixer", runtime=final_runtime, coordinator=coordinator,
+                down_consumer_pdl=bool(self.use_fused_gr_allreduce and emit_final_mlp_norm),
             )
         else:
             self.final_mixer = None
-        emit_final_mlp_norm = self.sample and not self._single_row_final_mixer
         if self.use_fused_gr_allreduce:
             for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
                 if mlp_hc is None:

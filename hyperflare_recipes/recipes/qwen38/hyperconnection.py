@@ -149,6 +149,7 @@ class PreparedHyperconnection:
         runtime=None,
         coordinator=None,
         emit_mxfp8: bool = False,
+        down_consumer_pdl: bool = False,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
@@ -171,15 +172,35 @@ class PreparedHyperconnection:
             raise ValueError("sharded hyperconnections require separate reduced-logit storage")
         self.injection = None if module.block_inject_weight is None else scratch.injection_logits
         down_output = scratch.projected_down if self.injection is None else scratch.down_and_injection
-        self.down = UnquantizedProjection(scratch.normalized, packed_down_projection(module),
-            down_output, session=session, name=f"{name}.down")
+        is_sm120 = torch.cuda.get_device_capability(device) == (12, 0)
+        # On SM120 non-sharded decode (2 <= M <= 32), fuse ScaledSilu into down's
+        # epilogue (cols < 320) so projection_gate reads projected[:, :320] directly
+        # without launching _ScaledSilu or stalling projection_gate's K-loop.
+        # M=1 keeps raw projected_down because _hc_gate_m1_gemv already fuses ScaledSilu.
+        self.down_fuses_scaled_silu = bool(
+            is_sm120
+            and not sharded
+            and 2 <= self.tokens <= 32
+            and (self.tokens <= 1 or scratch.projected_down.stride(0) % 16 == 0)
+        )
+        self.down = UnquantizedProjection(
+            scratch.normalized,
+            packed_down_projection(module),
+            down_output,
+            session=session,
+            name=f"{name}.down",
+            consumer_pdl=bool(down_consumer_pdl and is_sm120 and self.tokens <= 16),
+            epilogue_scaled_silu_cols=self.lowrank if self.down_fuses_scaled_silu else 0,
+            epilogue_scaled_silu_scale=0.25,
+        )
         self.emit_mxfp8 = bool(emit_mxfp8 and not sharded)
         if sharded:
             self.gate = PreparedShardedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace, scratch.gate_logits,
                 runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.gate")
         else:
-            self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
+            gate_source = scratch.projected_down if self.down_fuses_scaled_silu else scratch.bottleneck
+            self.gate = PreparedHyperconnectionGate(gate_source, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
                 session=session, name=f"{name}.gate", emit_mxfp8=self.emit_mxfp8,
                 projected_down=scratch.projected_down)
@@ -191,7 +212,7 @@ class PreparedHyperconnection:
         invocations = {
             "grouped_rmsnorm": {"eps": self.eps, "zero_centered": False, "weight_dtype": "float32"},
         }
-        if not getattr(self.gate, "fuses_scaled_silu", False):
+        if not self.down_fuses_scaled_silu and not getattr(self.gate, "fuses_scaled_silu", False):
             invocations["scaled_silu"] = {}
         if module.block_inject_weight is not None:
             invocations["combine"] = {"output_mode": "provided"}
@@ -255,7 +276,7 @@ class PreparedHyperconnection:
                 self.plans["grouped_rmsnorm"].handle, False)
         projected = self.down(normalized)
         injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
-        if getattr(self.gate, "fuses_scaled_silu", False):
+        if getattr(self, "down_fuses_scaled_silu", False) or getattr(self.gate, "fuses_scaled_silu", False):
             return self.gate(projected[:, :self.lowrank], normalized), injection
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
         torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
@@ -273,7 +294,7 @@ class PreparedHyperconnection:
                 self.plans["grouped_rmsnorm"].handle, False)
         projected = self.down(normalized)
         injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
-        if getattr(self.gate, "fuses_scaled_silu", False):
+        if getattr(self, "down_fuses_scaled_silu", False) or getattr(self.gate, "fuses_scaled_silu", False):
             mixed, a_values, a_scales = self.gate.call_mxfp8(projected[:, :self.lowrank], normalized)
             return mixed, injection, a_values, a_scales
         bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
