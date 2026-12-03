@@ -136,3 +136,119 @@ def test_moe_capacity_views_share_all_serial_layer_intermediates():
     for capacity in (0, 17):
         with pytest.raises(ValueError, match="capacity"):
             scratch.rows(capacity)
+
+
+def test_qwen38_moe_w4a16_small_m_occupancy_gating(monkeypatch):
+    from b12x.moe import fused_moe
+    from hyperflare_recipes.components import moe as comp_moe
+    from hyperflare_recipes.recipes.qwen38 import moe as qwen_moe
+
+    captured = []
+
+    class _DummyProj:
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace()
+            self.accepts_input_encoded = False
+            self.gate_projection = SimpleNamespace()
+
+    class _DummyRouter:
+        def __init__(self, *args, **kwargs):
+            self.plan = SimpleNamespace()
+
+    class _DummyExperts:
+        def __init__(self, *args, **kwargs):
+            captured.append(kwargs.get("w4a16_small_m_occupancy"))
+            self.reduces_into_shared = False
+            self.integrated_routing = False
+            self.plan = SimpleNamespace()
+
+    monkeypatch.setattr(qwen_moe, "UnquantizedProjection", _DummyProj)
+    monkeypatch.setattr(qwen_moe, "PreparedRouter", _DummyRouter)
+    monkeypatch.setattr(qwen_moe, "PreparedSharedExpert", _DummyProj)
+    monkeypatch.setattr(qwen_moe, "PreparedRoutedExperts", _DummyExperts)
+    monkeypatch.setattr(qwen_moe, "register_finalizer", lambda *a, **kw: None)
+
+    def _run_case(*, tokens, intermediate=320, prefill=False, reserve_sms=0, mode=fused_moe.ActivationMode.A16):
+        captured.clear()
+        experts = SimpleNamespace(
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=intermediate,
+            plan=SimpleNamespace(activation=SimpleNamespace(mode=mode)),
+        )
+        weights = qwen_moe.QwenMoeWeights(
+            router=torch.empty((512, 2560), dtype=torch.bfloat16),
+            experts=experts,
+            shared=SimpleNamespace(),
+            experts_a4_prefill=(mode == fused_moe.ActivationMode.A16),
+        )
+        source = torch.zeros((tokens, 2560), dtype=torch.bfloat16)
+        qwen_moe.PreparedQwenMoe(
+            source,
+            weights,
+            session=SimpleNamespace(),
+            name="moe",
+            prefill=prefill,
+            reserve_sms=reserve_sms,
+        )
+        assert len(captured) == 1
+        return captured[0]
+
+    assert _run_case(tokens=3) == 2
+    assert _run_case(tokens=64) == 2
+    assert _run_case(tokens=1) is None
+    assert _run_case(tokens=2) is None
+    assert _run_case(tokens=64, prefill=True) is None
+    assert _run_case(tokens=64, reserve_sms=4) is None
+    assert _run_case(tokens=64, intermediate=640) is None
+    assert _run_case(tokens=64, mode=fused_moe.ActivationMode.A4) is None
+
+    # PreparedRoutedExperts validation & scale_invocation isolation
+    scale_invs, exec_invs = [], []
+    fake_experts = SimpleNamespace(
+        num_experts=512,
+        has_csf_blocks=True,
+        w1_fp4=torch.empty(0), w2_fp4=torch.empty(0),
+        w1_blockscale=torch.empty(0), w2_blockscale=torch.empty(0),
+        w1_alphas=torch.empty(0), w2_alphas=torch.empty(0),
+        a1_gscale=torch.empty(0), a2_gscale=torch.empty(0),
+        representation=None,
+        nvfp4_csf=None,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="none")),
+    )
+    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda _e: None)
+    monkeypatch.setattr(comp_moe, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(comp_moe, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(comp_moe, "register_finalizer", lambda *_a, **_kw: None)
+
+    class _FakePlan:
+        def request(self, **kw):
+            return SimpleNamespace(name=kw["name"])
+
+    def _fake_plan_scale(*_a, **kw):
+        scale_invs.append(kw["invocation"])
+        return _FakePlan()
+
+    def _fake_plan_exec(*_a, **kw):
+        exec_invs.append(kw["invocation"])
+        return _FakePlan()
+
+    monkeypatch.setattr(fused_moe, "plan_scale_expansion", _fake_plan_scale)
+    monkeypatch.setattr(fused_moe, "plan_execution", _fake_plan_exec)
+
+    src = torch.zeros((8, 2560), dtype=torch.bfloat16)
+    ids = torch.zeros((8, 10), dtype=torch.int32)
+    wts = torch.full((8, 10), 0.1, dtype=torch.float32)
+    out = torch.zeros((8, 2560), dtype=torch.bfloat16)
+    for bad in (True, 0, 3):
+        with pytest.raises(ValueError, match="w4a16_small_m_occupancy must be 1 or 2"):
+            comp_moe.PreparedRoutedExperts(
+                src, fake_experts, ids, wts, out, session=SimpleNamespace(), name="m",
+                w4a16_small_m_occupancy=bad,
+            )
+    comp_moe.PreparedRoutedExperts(
+        src, fake_experts, ids, wts, out, session=SimpleNamespace(), name="m",
+        w4a16_small_m_occupancy=2,
+    )
+    assert "w4a16_small_m_occupancy" not in scale_invs[0]
+    assert exec_invs[0]["w4a16_small_m_occupancy"] == 2

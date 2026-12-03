@@ -223,10 +223,27 @@ class PreparedQwenMoe:
             input_encoded=None if will_concurrent_shared else input_encoded,
             gate_source=router_source if self.router_tokens < source.shape[0] else None)
         self.accepts_input_encoded = self.shared.accepts_input_encoded
+        # Narrow packed NVFP4 A16 experts (I_tp2=320 <= 512) gain 1.13x-1.43x in cold
+        # DRAM across M=3..64 with two resident W4A16 small-M CTAs per SM.
+        activation_mode = getattr(
+            getattr(getattr(weights.experts, "plan", None), "activation", None), "mode", None
+        )
+        small_m_occupancy = (
+            2
+            if (
+                not prefill
+                and reserve_sms == 0
+                and activation_mode == fused_moe.ActivationMode.A16
+                and weights.experts.intermediate_size <= 512
+                and source.shape[0] >= 3
+            )
+            else None
+        )
         self.experts = PreparedRoutedExperts(source, weights.experts, scratch.router.ids,
             scratch.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan if self.router_tokens == source.shape[0] else None,
-            a4_prefill=prefill and weights.experts_a4_prefill, reserve_sms=reserve_sms)
+            a4_prefill=prefill and weights.experts_a4_prefill, reserve_sms=reserve_sms,
+            w4a16_small_m_occupancy=small_m_occupancy)
         self.can_split_output = not getattr(self.experts, "reduces_into_shared", False)
         self._experts_accept_prequant = False
         tokens = int(source.shape[0])

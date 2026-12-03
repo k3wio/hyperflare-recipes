@@ -212,9 +212,13 @@ class PreparedRoutedExperts:
     def __init__(self, source, experts, ids, weights, output, *, session: PreparationSession, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, routing=None, router=None, route_output=None, activation_mode=None,
-                 a_scales=None, reserve_sms: int = 0):
+                 a_scales=None, reserve_sms: int = 0, w4a16_small_m_occupancy: int | None = None):
         from b12x.moe.fused_moe import materialize_scale_templates
 
+        if w4a16_small_m_occupancy is not None and (
+            type(w4a16_small_m_occupancy) is not int or w4a16_small_m_occupancy not in (1, 2)
+        ):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
         # exact tensors, not opaque execution scratch or the discarded source.
@@ -288,11 +292,16 @@ class PreparedRoutedExperts:
             self.route_inputs = dict(router_logits=router.logits,
                 selected_logits=router.scratch.selected_logits, **router.options)
         integrated_query = router.plan.query if self.route_inputs else None
-        invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
+        scale_invocation = FrozenMapping({**precision, "tuning_route_pattern": TUNING_WORKLOAD_VERSION,
             "tuning_route_source": "b12x",
             **({"tuning_execution": "cuda_graph"} if experts.has_csf_blocks else {})})
+        invocation = (
+            scale_invocation
+            if w4a16_small_m_occupancy is None
+            else FrozenMapping({**scale_invocation.to_dict(), "w4a16_small_m_occupancy": w4a16_small_m_occupancy})
+        )
         self.scale_plan = fused_moe.plan_scale_expansion(
-            experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=invocation,
+            experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=scale_invocation,
         ) if experts.has_csf_blocks else None
         self.plan = fused_moe.plan_execution(
             experts=experts,
