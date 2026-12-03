@@ -168,12 +168,12 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
     assert len(declared) == 0
 
     # 2. SM120 M=64 stays on b12x (faster than triton_bptr_4acc inside CUDA graphs)
-    #    and fuses ScaledSilu when 16-aligned projected_down (e.g. stride 336) is supplied
+    #    with separate ScaledSilu so projection_gate stays on its 1-kernel fast path
     g_64 = _make(64, projected_down=_FakeCudaTensor((64, rank), row_stride=336))
     assert g_64.implementation == "b12x"
-    assert g_64.fuses_scaled_silu is True
+    assert g_64.fuses_scaled_silu is False
     assert g_64.plan is not None
-    assert g_64.plan.invocation == FrozenMapping({"fuse_scaled_silu": True})
+    assert g_64.plan.invocation == FrozenMapping()
     assert len(declared) == 1 and len(warmed) == 0
 
     # 3. SM120 M=1024 and M=4096 -> triton_bptr_4acc with EVICT_NORM=(rows >= 4096)
@@ -187,15 +187,13 @@ def test_prepared_hyperconnection_gate_sm120_triton_gating(monkeypatch):
     assert g_4096.implementation == "triton_bptr_4acc"
     assert warmed[0][2]["EVICT_NORM"] is True
 
-    # 4. emit_mxfp8=True stays on b12x and fuses ScaledSilu when projected_down is supplied
+    # 4. emit_mxfp8=True stays on b12x with separate ScaledSilu
     proj_64 = torch.zeros((64, 336), dtype=torch.bfloat16)[:, :rank]
     g_mx = _make(64, emit_mxfp8=True, projected_down=proj_64)
     assert g_mx.implementation == "b12x"
-    assert g_mx.fuses_scaled_silu is True
+    assert g_mx.fuses_scaled_silu is False
     assert g_mx.plan is not None
-    assert g_mx.plan.invocation == FrozenMapping(
-        {"emit_mxfp8": True, "fuse_scaled_silu": True}
-    )
+    assert g_mx.plan.invocation == FrozenMapping({"emit_mxfp8": True})
     assert len(declared) == 1 and len(warmed) == 0
 
     # 5. Non-SM120 (e.g. SM103) stays on b12x
