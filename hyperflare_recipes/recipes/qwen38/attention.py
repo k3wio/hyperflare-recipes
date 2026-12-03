@@ -324,6 +324,9 @@ class PreparedAttention:
             else frozenset()
         )
         self.accepts_input_encoded = bool(self._input_encoded_keys)
+        self.all_inputs_encoded = bool(
+            self._input_encoded_keys == frozenset(("qkv_proj", "indexer.index_qk_proj"))
+        )
 
         self.projections = {}
         def projection(source, weight, output, key, *, encoded=None):

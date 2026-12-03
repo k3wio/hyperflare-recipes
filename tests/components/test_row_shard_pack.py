@@ -12,8 +12,12 @@ import torch
 
 from hyperflare_recipes.components.row_shard_pack import (
     pack_bf16_routes,
+    pack_mxfp8_rows,
     packed_bf16_route_columns,
+    packed_mxfp8_columns,
     unpack_bf16_routes,
+    unpack_mxfp8_to_encoded_bases,
+    write_extra_into_packed_mxfp8,
 )
 
 
@@ -111,3 +115,102 @@ def test_pack_unpack_bf16_routes_cuda_bit_exact():
     assert torch.equal(out_acts.view(torch.uint16), acts.view(torch.uint16))
     assert torch.equal(out_ids, ids)
     assert torch.equal(out_weights.view(torch.int32), weights.view(torch.int32))
+
+
+def test_packed_mxfp8_columns_validation():
+    assert packed_mxfp8_columns(2560) == 1344
+    assert packed_mxfp8_columns(2560, extra_bf16_cols=96) == 1440
+    assert packed_mxfp8_columns(128) == 96
+    for hidden, extra in ((0, 0), (64, 0), (2560, -2), (2560, 3)):
+        with pytest.raises(ValueError):
+            packed_mxfp8_columns(hidden, extra_bf16_cols=extra)
+
+
+@pytest.mark.parametrize("rows", [128, 130, 256])
+def test_pack_unpack_mxfp8_and_extra_cpu_bit_exact(rows):
+    from hyperflare_recipes.components.mhc_overlap import pack_mxfp8_scale_mma
+
+    gen = torch.Generator(device="cpu").manual_seed(77 + rows)
+    hidden = 2560
+    a_vals = (torch.randn((rows, hidden), generator=gen) * 3.0).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(100, 150, (rows, hidden // 32), generator=gen, dtype=torch.uint8)
+    expected_mma = pack_mxfp8_scale_mma(a_scales, hidden)
+
+    packed = pack_mxfp8_rows(a_vals, a_scales)
+    assert packed.shape == (rows, 1344)
+    assert packed.dtype is torch.bfloat16
+    out_vals, out_sc_rows, out_sc_mma = unpack_mxfp8_to_encoded_bases(packed, hidden=hidden)
+    assert torch.equal(out_vals.view(torch.uint8), a_vals.view(torch.uint8))
+    assert torch.equal(out_sc_rows, a_scales.view(1, rows, hidden // 32))
+    assert torch.equal(out_sc_mma, expected_mma)
+
+    extra = (torch.randn((rows, 96), generator=gen) * 0.5).bfloat16()
+    packed_ex = pack_mxfp8_rows(a_vals, a_scales, extra_bf16=extra)
+    assert packed_ex.shape == (rows, 1440)
+    packed_ip = torch.zeros_like(packed_ex)
+    packed_ip.view(torch.uint8)[:, :hidden].copy_(a_vals.view(torch.uint8))
+    packed_ip.view(torch.uint8)[:, hidden : hidden + hidden // 32].copy_(a_scales)
+    write_extra_into_packed_mxfp8(packed_ip, extra, hidden=hidden)
+    assert torch.equal(packed_ip.view(torch.uint16), packed_ex.view(torch.uint16))
+
+    for rank in (0, 1):
+        off = torch.tensor([rank * 24], dtype=torch.int32)
+        (v, sr, sm), ba_slice = unpack_mxfp8_to_encoded_bases(
+            packed_ex, hidden=hidden, extra_bf16_cols=96, extra_slice_cols=48, extra_col_offset_i32=off
+        )
+        assert torch.equal(v.view(torch.uint8), a_vals.view(torch.uint8))
+        assert torch.equal(sr, a_scales.view(1, rows, hidden // 32))
+        assert torch.equal(sm, expected_mma)
+        assert torch.equal(ba_slice.view(torch.uint16), extra[:, rank * 48 : (rank + 1) * 48].view(torch.uint16))
+
+    with pytest.raises(ValueError, match="extra_col_offset_i32"):
+        unpack_mxfp8_to_encoded_bases(
+            packed_ex,
+            hidden=hidden,
+            extra_bf16_cols=96,
+            extra_slice_cols=48,
+            extra_col_offset_i32=torch.tensor([0], dtype=torch.int64),
+        )
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+@pytest.mark.parametrize("rows", [130, 2048])
+def test_pack_unpack_mxfp8_and_extra_cuda_bit_exact(rows):
+    from hyperflare_recipes.components.mhc_overlap import pack_mxfp8_scale_mma
+
+    dev = torch.device("cuda", 0)
+    gen = torch.Generator(device="cpu").manual_seed(321 + rows)
+    hidden = 2560
+    a_vals = (torch.randn((rows, hidden), generator=gen) * 3.0).to(torch.float8_e4m3fn).to(dev)
+    a_scales = torch.randint(100, 150, (rows, hidden // 32), generator=gen, dtype=torch.uint8).to(dev)
+    expected_mma = pack_mxfp8_scale_mma(a_scales, hidden)
+
+    packed = pack_mxfp8_rows(a_vals, a_scales)
+    out_vals, out_sc_rows, out_sc_mma = unpack_mxfp8_to_encoded_bases(packed, hidden=hidden)
+    assert torch.equal(out_vals.view(torch.uint8), a_vals.view(torch.uint8))
+    assert torch.equal(out_sc_rows, a_scales.view(1, rows, hidden // 32))
+    assert torch.equal(out_sc_mma, expected_mma)
+
+    extra = (torch.randn((rows, 96), generator=gen) * 0.5).bfloat16().to(dev)
+    packed_ex = pack_mxfp8_rows(a_vals, a_scales, extra_bf16=extra)
+    for rank in (0, 1):
+        off = torch.tensor([rank * 24], dtype=torch.int32, device=dev)
+        (v, sr, sm), ba_slice = unpack_mxfp8_to_encoded_bases(
+            packed_ex, hidden=hidden, extra_bf16_cols=96, extra_slice_cols=48, extra_col_offset_i32=off
+        )
+        assert torch.equal(v.view(torch.uint8), a_vals.view(torch.uint8))
+        assert torch.equal(sr, a_scales.view(1, rows, hidden // 32))
+        assert torch.equal(sm, expected_mma)
+        assert torch.equal(ba_slice.view(torch.uint16), extra[:, rank * 48 : (rank + 1) * 48].view(torch.uint16))
+
+    with pytest.raises(ValueError, match="extra_col_offset_i32"):
+        unpack_mxfp8_to_encoded_bases(
+            packed_ex,
+            hidden=hidden,
+            extra_bf16_cols=96,
+            extra_slice_cols=48,
+            extra_col_offset_i32=torch.tensor([0], dtype=torch.int64),
+        )

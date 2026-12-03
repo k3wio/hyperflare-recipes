@@ -150,6 +150,8 @@ class PreparedHyperconnection:
         coordinator=None,
         emit_mxfp8: bool = False,
         down_consumer_pdl: bool = False,
+        mxfp8_pack_bf16_cols: int = 0,
+        emit_bf16_with_mxfp8: bool = True,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
@@ -203,7 +205,9 @@ class PreparedHyperconnection:
             self.gate = PreparedHyperconnectionGate(gate_source, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
                 session=session, name=f"{name}.gate", emit_mxfp8=self.emit_mxfp8,
-                projected_down=scratch.projected_down)
+                projected_down=scratch.projected_down,
+                mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
+                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8)
 
         caps = hc.Caps(device=device, max_tokens=self.tokens, hidden_size=2560, streams=4, lowrank=self.lowrank)
         self.plans = {}
@@ -302,6 +306,29 @@ class PreparedHyperconnection:
                                                   self.plans["scaled_silu"].handle)
         mixed, a_values, a_scales = self.gate.call_mxfp8(bottleneck, normalized)
         return mixed, injection, a_values, a_scales
+
+    def mix_runtime_mxfp8_packed(self, residual, normalized=None, *, pack_bf16_cols: int):
+        if not self.emit_mxfp8:
+            raise ValueError("PreparedHyperconnection was not prepared with emit_mxfp8=True")
+        if normalized is None:
+            normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=residual.device)
+            torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+                residual, self.norm_gain, normalized, float(self.eps),
+                self.plans["grouped_rmsnorm"].handle, False)
+        projected = self.down(normalized)
+        injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
+        if getattr(self, "down_fuses_scaled_silu", False) or getattr(self.gate, "fuses_scaled_silu", False):
+            mixed, packed = self.gate.call_mxfp8_packed(
+                projected[:, :self.lowrank], normalized, pack_bf16_cols=pack_bf16_cols
+            )
+            return mixed, injection, packed
+        bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
+        torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
+                                                  self.plans["scaled_silu"].handle)
+        mixed, packed = self.gate.call_mxfp8_packed(
+            bottleneck, normalized, pack_bf16_cols=pack_bf16_cols
+        )
+        return mixed, injection, packed
 
     def combine_runtime(self, residual, block_output, injection):
         combined = torch.empty_like(residual)

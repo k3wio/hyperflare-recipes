@@ -410,6 +410,16 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
         coordinator = CollectivePreparation(group)
         shard = TensorParallelShard(rank, world)
         weights = _make_mini_model_weights(device, shard, num_layers=5)
+        # Assemble replicated in_proj_ba on layers 1 and 4 (mxfp8_ba packed path)
+        # without perturbing the per-layer RNG stream, while omitting layer 2 to
+        # also keep the bf16 fallback path covered (layer 3 is pure MXFP8 QSA).
+        for idx in (1, 4):
+            local_ba = weights.layers[idx].attention["in_proj_ba"].cpu()
+            gathered_ba = [torch.empty_like(local_ba) for _ in range(world)]
+            dist.all_gather(gathered_ba, local_ba, group=group)
+            weights.layers[idx].attention["in_proj_ba_replicated"] = torch.cat(
+                gathered_ba, dim=0
+            ).contiguous().to(device)
         context = 16384
         num_pages = 256
         slots = 4
@@ -505,6 +515,11 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
             qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
         )
         assert pipe_decoder.pipelined_prefill is True
+        assert pipe_decoder.row_shard_dma is True
+        assert pipe_decoder.row_shard_ops[1].att_pack_mode == "mxfp8_ba"
+        assert pipe_decoder.row_shard_ops[2].att_pack_mode == "bf16"
+        assert pipe_decoder.row_shard_ops[3].att_pack_mode == "mxfp8"
+        assert pipe_decoder.row_shard_ops[4].att_pack_mode == "mxfp8_ba"
         s = pipe_decoder.state
         pipe_decoder.capture_context(
             SimpleNamespace(

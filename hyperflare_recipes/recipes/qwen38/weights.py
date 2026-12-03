@@ -160,6 +160,26 @@ class QwenWeightLoader(DirectWeightLoader):
                     ),
                     "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
                 }
+        ba_formats = {self.linear_format(f"{prefix}.in_proj_b"), self.linear_format(f"{prefix}.in_proj_a")}
+        if self.shard.world_size > 1 and ba_formats == {"bfloat16"}:
+            ba_names, ba_ranges = [], []
+            for rank_idx in range(self.shard.world_size):
+                rank_heads = TensorParallelShard(rank_idx, self.shard.world_size).partition(48)
+                ba_names.extend((f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"))
+                ba_ranges.extend((rank_heads, rank_heads))
+            ba_full = self.load_linear_group(tuple(ba_names), row_ranges=tuple(ba_ranges))
+            local_ba = 96 // self.shard.world_size
+            r0 = self.shard.rank * local_ba
+            return {
+                "in_proj_qkvz": self.load_linear_group(
+                    (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
+                    row_ranges=(*qkv, value)),
+                # Clone the rank-local slice so every TP rank has storage_offset == 0
+                # and identical storage-aliasing metadata for AOT cross-rank lending.
+                "in_proj_ba": ba_full[r0 : r0 + local_ba].clone(),
+                "in_proj_ba_replicated": ba_full,
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
         return {
             "in_proj_qkvz": self.load_linear_group(
                 (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
