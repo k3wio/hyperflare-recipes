@@ -20,9 +20,13 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
 
+_DEFER_LAUNCH_BIT = 1
+_APPLY_GATE_BIT = 2
+
+
 def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                        workspace, plans, activation, limit, round_silu, auxiliary,
-                       encoded, encoding_offsets, quantizers):
+                       encoded, encoding_offsets, quantizers, *, apply_gate=False):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
     def project(value, index, output):
@@ -86,6 +90,9 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
             project(intermediate, 1, projected)
         if len(weights) == 3:
             project(source, 2, outputs[3])
+            if apply_gate:
+                outputs[3].sigmoid_()
+                projected.mul_(outputs[3])
 
 
 @torch.library.custom_op("flare::start_shared_expert", mutates_args=("outputs", "workspace", "encoded"))
@@ -101,10 +108,11 @@ def _start_shared_expert(
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
     auxiliary.wait_stream(main)
-    if not launch_order:
+    if not (launch_order & _DEFER_LAUNCH_BIT):
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
-                           encoded, encoding_offsets, quantizers)
+                           encoded, encoding_offsets, quantizers,
+                           apply_gate=bool(launch_order & _APPLY_GATE_BIT))
 
 
 @_start_shared_expert.register_fake
@@ -126,10 +134,11 @@ def _join_shared_expert(
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
-    if launch_order:
+    if launch_order & _DEFER_LAUNCH_BIT:
         _run_shared_expert(source, weights, scales, gains, activation_scales, scale_kinds, outputs,
                            workspace, plans, activation, limit, round_silu, auxiliary,
-                           encoded, encoding_offsets, quantizers)
+                           encoded, encoding_offsets, quantizers,
+                           apply_gate=bool(launch_order & _APPLY_GATE_BIT))
     main.wait_stream(auxiliary)
 
 
@@ -169,19 +178,24 @@ class ConcurrentSharedExpert:
     """
 
     def __init__(self, mlp, *, parallel_plans, session, workspace: ScratchArena,
-                 gate_projection=None, defer_launch=False):
+                 gate_projection=None, defer_launch=False, apply_gate=False):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
 
         if not isinstance(workspace, ScratchArena) or not parallel_plans:
             raise ValueError("shared-expert overlap requires an arena and concurrent main-stream plans")
+        if apply_gate and gate_projection is None:
+            raise ValueError("apply_gate requires a gate_projection")
         self.activation = getattr(mlp, "activation", "swiglu")
         if self.activation not in ("swiglu", "relu2"):
             raise ValueError("shared-expert overlap requires SwiGLU or ReLU-squared activation")
         self.limit = getattr(mlp, "swiglu_limit", float("inf"))
         self.round_silu = getattr(mlp, "round_silu", True)
         self.mlp, self.parallel_plans, self.arena = mlp, tuple(parallel_plans), workspace
-        self.defer_launch = bool(defer_launch)
+        self.launch_order = (
+            (_DEFER_LAUNCH_BIT if defer_launch else 0)
+            | (_APPLY_GATE_BIT if apply_gate else 0)
+        )
         self.projections = (mlp.up_projection, mlp.down_projection)
         self.outputs = [mlp.up_projection.output, mlp.intermediate, mlp.down_projection.output]
         if gate_projection is not None:
@@ -279,11 +293,17 @@ class ConcurrentSharedExpert:
 
     @property
     def defer_launch(self):
-        return bool(self.launch_order)
+        return bool(self.launch_order & _DEFER_LAUNCH_BIT)
 
     @defer_launch.setter
     def defer_launch(self, value):
-        self.launch_order = int(bool(value))
+        self.launch_order = (self.launch_order & ~_DEFER_LAUNCH_BIT) | (
+            _DEFER_LAUNCH_BIT if value else 0
+        )
+
+    @property
+    def apply_gate(self):
+        return bool(self.launch_order & _APPLY_GATE_BIT)
 
     def refresh(self, parallel_plans, arena):
         main_bytes = max(plan.memory_requirements().scratch_nbytes for plan in parallel_plans)

@@ -324,7 +324,8 @@ class PreparedQwenMoe:
         if will_concurrent_shared:
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),
-                gate_projection=self.shared.gate_projection, session=session, workspace=workspace)
+                gate_projection=self.shared.gate_projection, session=session, workspace=workspace,
+                apply_gate=True)
 
             def finalize_overlap():
                 self.concurrent_shared.defer_launch = (
@@ -404,6 +405,8 @@ class PreparedQwenMoe:
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
             if self.concurrent_shared is not None:
                 projected = self.concurrent_shared.finish(pending, staged.rows)
+                if getattr(self.concurrent_shared, "apply_gate", False):
+                    return self.experts.reduce(projected, staged=staged)
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
@@ -421,6 +424,8 @@ class PreparedQwenMoe:
         routed = self.experts(source, routes.ids, routes.weights, **expert_kw)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
+            if getattr(self.concurrent_shared, "apply_gate", False):
+                return (routed, projected) if split_output else routed + projected
             gate = pending.gate
         if split_output:
             shared = self.shared.finish_runtime(projected, gate)
