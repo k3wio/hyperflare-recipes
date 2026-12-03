@@ -192,9 +192,10 @@ class ConcurrentSharedExpert:
         self.limit = getattr(mlp, "swiglu_limit", float("inf"))
         self.round_silu = getattr(mlp, "round_silu", True)
         self.mlp, self.parallel_plans, self.arena = mlp, tuple(parallel_plans), workspace
+        self._apply_gate = bool(apply_gate)
         self.launch_order = (
             (_DEFER_LAUNCH_BIT if defer_launch else 0)
-            | (_APPLY_GATE_BIT if apply_gate else 0)
+            | (_APPLY_GATE_BIT if self._apply_gate else 0)
         )
         self.projections = (mlp.up_projection, mlp.down_projection)
         self.outputs = [mlp.up_projection.output, mlp.intermediate, mlp.down_projection.output]
@@ -297,13 +298,14 @@ class ConcurrentSharedExpert:
 
     @defer_launch.setter
     def defer_launch(self, value):
-        self.launch_order = (self.launch_order & ~_DEFER_LAUNCH_BIT) | (
-            _DEFER_LAUNCH_BIT if value else 0
+        self.launch_order = (
+            (_DEFER_LAUNCH_BIT if value else 0)
+            | (_APPLY_GATE_BIT if getattr(self, "_apply_gate", False) else 0)
         )
 
     @property
     def apply_gate(self):
-        return bool(self.launch_order & _APPLY_GATE_BIT)
+        return bool(getattr(self, "_apply_gate", False))
 
     def refresh(self, parallel_plans, arena):
         main_bytes = max(plan.memory_requirements().scratch_nbytes for plan in parallel_plans)
