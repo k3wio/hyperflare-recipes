@@ -275,6 +275,7 @@ class PreparedRoutedExperts:
         self.experts = experts
         self.preparation_arena = workspace
         self.num_experts = experts.num_experts
+        self.top_k = int(ids.shape[1])
         self.precision = precision
         self.output = output
         self.output_source = output
@@ -321,6 +322,15 @@ class PreparedRoutedExperts:
                 reserve_sms=reserve_sms),
             scale_expansion=self.scale_plan, invocation=invocation, routing=routing,
             activation_mode=activation_mode,
+        )
+        self.supports_a4_prequant = bool(
+            isinstance(experts, fused_moe.PreparedExperts)
+            and self.precision.get("a4_prefill")
+            and not self.grouped_output
+            and not self.route_inputs
+            and not self.prequantized_input
+            and experts.hidden_size % 64 == 0
+            and fused_moe.supports_prequant_a4(self.plan, source.shape[0], experts=experts)
         )
         route_input_templates = dict(self.route_inputs)
         scale_input_kwargs = {"a_scales": a_scales} if self.prequantized_input else {}
@@ -375,7 +385,7 @@ class PreparedRoutedExperts:
 
     def _finalize_functional(self):
         from b12x.moe.fused_moe import (
-            release_scale_templates, scale_buffers, supports_prequant_mxfp8,
+            release_scale_templates, scale_buffers, supports_prequant_a4, supports_prequant_mxfp8,
         )
 
         specs = self.plan.scratch_specs()
@@ -384,8 +394,15 @@ class PreparedRoutedExperts:
         self.workspace_nbytes = specs[0].nbytes
         self.scale_inputs, storage = scale_buffers(self.binding)
         self.scale_layouts = tuple((tuple(t.shape), t.stride(), t.dtype) for t in storage)
+        self.hidden_size = int(self.output_layout[0][1])
         self.accepts_prequant_mxfp8 = (
             not self.integrated_routing and supports_prequant_mxfp8(self.plan, self.output_layout[0][0])
+        )
+        self.accepts_prequant_a4 = (
+            not self.integrated_routing
+            and not self.grouped_output
+            and self.hidden_size % 64 == 0
+            and bool(supports_prequant_a4(self.plan, self.output_layout[0][0]))
         )
         self.experts.release_weight_views()
         if self.experts.has_csf_blocks and self.preparation_arena is not None:
@@ -394,6 +411,86 @@ class PreparedRoutedExperts:
         self.scratch = self.binding = None
         self.route_inputs = {}
         self.preparation_arena = None
+
+    def a4_quant_shard(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a BF16 row shard [shard_rows, K] into A4-packed (x_q, x_sf)."""
+        from b12x.moe.fused_moe import prepared_moe_a4_quant_out
+
+        if self.output is not None or not getattr(self, "accepts_prequant_a4", False):
+            raise RuntimeError("functional experts were not prepared for prequantized A4 prefill")
+        if (
+            source.ndim != 2
+            or source.shape[1] != self.hidden_size
+            or source.dtype is not torch.bfloat16
+            or not source.is_contiguous()
+        ):
+            raise ValueError(f"a4_quant_shard requires contiguous BF16 [rows, {self.hidden_size}]")
+        rows = int(source.shape[0])
+        x_q = torch.empty((rows, self.hidden_size // 8), dtype=torch.int32, device=source.device)
+        x_sf = torch.empty((rows, self.hidden_size // 64), dtype=torch.int32, device=source.device)
+        prepared_moe_a4_quant_out(source, x_q, x_sf, self.plan.handle)
+        return x_q, x_sf
+
+    def call_a4_prequant(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute A4 prefill routed experts from pre-quantized (x_q, x_sf)."""
+        from b12x.moe.fused_moe import prepared_moe_a4_prequant_out
+
+        if self.output is not None or not getattr(self, "accepts_prequant_a4", False):
+            raise RuntimeError("call_a4_prequant requires functional experts prepared for A4 prefill")
+        shape, stride, dtype = self.output_layout
+        expected_q = (shape[0], self.hidden_size // 8)
+        expected_sf = (shape[0], self.hidden_size // 64)
+        if x_q.shape != expected_q or x_q.dtype is not torch.int32 or not x_q.is_contiguous():
+            raise ValueError(f"call_a4_prequant requires contiguous int32 x_q of shape {expected_q}")
+        if (
+            x_sf.shape != expected_sf
+            or x_sf.dtype is not torch.int32
+            or not x_sf.is_contiguous()
+            or x_sf.device != x_q.device
+        ):
+            raise ValueError(
+                f"call_a4_prequant requires contiguous int32 x_sf of shape {expected_sf} on {x_q.device}"
+            )
+        expected_k = getattr(self, "top_k", None)
+        if (
+            ids.ndim != 2
+            or ids.shape[0] != shape[0]
+            or (expected_k is not None and ids.shape[1] != expected_k)
+            or (expected_k is None and ids.shape[1] <= 0)
+            or ids.dtype is not torch.int32
+            or not ids.is_contiguous()
+            or ids.device != x_q.device
+        ):
+            raise ValueError(
+                f"call_a4_prequant requires contiguous int32 ids of shape ({shape[0]}, "
+                f"{expected_k if expected_k is not None else 'top_k'}) on {x_q.device}"
+            )
+        if (
+            weights.shape != ids.shape
+            or weights.dtype is not torch.float32
+            or not weights.is_contiguous()
+            or weights.device != x_q.device
+        ):
+            raise ValueError(
+                f"call_a4_prequant requires contiguous float32 weights of shape {tuple(ids.shape)} on {x_q.device}"
+            )
+        output = torch.empty_strided(shape, stride, dtype=dtype, device=x_q.device)
+        scratch = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=x_q.device)
+        storage = [
+            torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=x_q.device)
+            for s_shape, s_stride, s_dtype in self.scale_layouts
+        ]
+        prepared_moe_a4_prequant_out(
+            x_q, x_sf, weights, ids, output, scratch, self.scale_inputs, storage,
+            self.plan.handle, True, None, None, None, None, None, False,
+        )
+        return output
 
     def route(self, logits: torch.Tensor, *, image_mask=None, num_valid_tokens=None):
         if self.output is None:

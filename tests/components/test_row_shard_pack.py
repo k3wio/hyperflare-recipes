@@ -13,7 +13,10 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.row_shard_pack import (
+    pack_a4_routes,
+    packed_a4_route_columns,
     packed_mxfp8_columns,
+    unpack_a4_routes,
     unpack_mxfp8_to_encoded_bases,
     write_extra_into_packed_mxfp8,
 )
@@ -471,3 +474,283 @@ def test_hc_gate_mxfp8_packed_bit_exact_and_fullgraph_compile(
         stream.synchronize()
         graph.reset()
 
+
+def test_packed_a4_route_columns_validation():
+    assert packed_a4_route_columns(2560, 10) == 768
+    assert packed_a4_route_columns(2048, 8) == 608
+    assert packed_a4_route_columns(2560, 9) == 768
+    assert packed_a4_route_columns(2560, 1) == 736
+    for hidden, top_k in ((0, 10), (32, 10), (2560, 0), (2560, -2), (2560, True), (True, 8)):
+        with pytest.raises(ValueError):
+            packed_a4_route_columns(hidden, top_k)
+
+
+def test_row_shard_pack_fail_closed_validation():
+    rows, hidden, extra_cols, top_k = 8, 2560, 96, 10
+    total_mxfp8 = packed_mxfp8_columns(hidden, extra_bf16_cols=extra_cols)
+    packed = torch.zeros((rows, total_mxfp8), dtype=torch.bfloat16)
+    extra = torch.zeros((rows, extra_cols), dtype=torch.bfloat16)
+
+    # write_extra_into_packed_mxfp8 rejections.
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed[0], extra, hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed, torch.zeros((rows, 0), dtype=torch.bfloat16), hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed.t().contiguous().t(), extra, hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed.float(), extra, hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed, extra.t().contiguous().t(), hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed, extra.float(), hidden=hidden)
+    with pytest.raises(ValueError):
+        write_extra_into_packed_mxfp8(packed, extra[:-1], hidden=hidden)
+
+    # unpack_mxfp8_to_encoded_bases rejections.
+    with pytest.raises(ValueError):
+        unpack_mxfp8_to_encoded_bases(packed.t().contiguous().t(), hidden=hidden, extra_bf16_cols=extra_cols)
+    with pytest.raises(ValueError):
+        unpack_mxfp8_to_encoded_bases(packed.float(), hidden=hidden, extra_bf16_cols=extra_cols)
+    with pytest.raises(ValueError):
+        unpack_mxfp8_to_encoded_bases(
+            packed, hidden=hidden, extra_bf16_cols=extra_cols, extra_slice_cols=3,
+            extra_col_offset_i32=torch.tensor([0], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError):
+        unpack_mxfp8_to_encoded_bases(
+            packed, hidden=hidden, extra_bf16_cols=extra_cols, extra_slice_cols=extra_cols + 2,
+            extra_col_offset_i32=torch.tensor([0], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError):
+        unpack_mxfp8_to_encoded_bases(
+            packed, hidden=hidden, extra_bf16_cols=extra_cols, extra_slice_cols=48,
+            extra_col_offset_i32=None,
+        )
+
+    # pack_a4_routes / unpack_a4_routes rejections.
+    x_q = torch.zeros((rows, hidden // 8), dtype=torch.int32)
+    x_sf = torch.zeros((rows, hidden // 64), dtype=torch.int32)
+    ids = torch.zeros((rows, top_k), dtype=torch.int32)
+    wts = torch.zeros((rows, top_k), dtype=torch.float32)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q.t().contiguous().t(), x_sf, ids, wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q.long(), x_sf, ids, wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf.t().contiguous().t(), ids, wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf[:, :-1].contiguous(), ids, wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf, ids.long(), wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf, ids[:-1], wts)
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf, ids, wts.bfloat16())
+    with pytest.raises(ValueError):
+        pack_a4_routes(x_q, x_sf, ids, wts.t().contiguous().t())
+
+    a4_packed = pack_a4_routes(x_q, x_sf, ids, wts)
+    with pytest.raises(ValueError):
+        unpack_a4_routes(a4_packed.t().contiguous().t(), hidden=hidden, top_k=top_k)
+    with pytest.raises(ValueError):
+        unpack_a4_routes(a4_packed.float(), hidden=hidden, top_k=top_k)
+    with pytest.raises(ValueError):
+        unpack_a4_routes(a4_packed[:, :-2].contiguous(), hidden=hidden, top_k=top_k)
+
+
+def test_routed_experts_a4_prequant_fail_closed_validation():
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+
+    rows, hidden, top_k = 16, 2560, 10
+    src = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    x_q = torch.zeros((rows, hidden // 8), dtype=torch.int32)
+    x_sf = torch.zeros((rows, hidden // 64), dtype=torch.int32)
+    ids = torch.zeros((rows, top_k), dtype=torch.int32)
+    wts = torch.zeros((rows, top_k), dtype=torch.float32)
+
+    def make_stub(*, output=None, accepts=True):
+        stub = object.__new__(PreparedRoutedExperts)
+        stub.output = output
+        stub.accepts_prequant_a4 = accepts
+        stub.hidden_size = hidden
+        stub.top_k = top_k
+        stub.output_layout = ((rows, hidden), (hidden, 1), torch.bfloat16)
+        stub.workspace_nbytes = 64
+        stub.scale_inputs = []
+        stub.scale_layouts = ()
+        stub.plan = SimpleNamespace(handle=0)
+        return stub
+
+    # accepts_prequant_a4=False or non-functional output is not None raises RuntimeError.
+    for stub in (make_stub(accepts=False), make_stub(output=src)):
+        with pytest.raises(RuntimeError):
+            stub.a4_quant_shard(src)
+        with pytest.raises(RuntimeError):
+            stub.call_a4_prequant(x_q, x_sf, ids, wts)
+
+    # a4_quant_shard input validation.
+    stub = make_stub()
+    with pytest.raises(ValueError):
+        stub.a4_quant_shard(src.float())
+    with pytest.raises(ValueError):
+        stub.a4_quant_shard(src[:, :-64].contiguous())
+    with pytest.raises(ValueError):
+        stub.a4_quant_shard(src.t().contiguous().t())
+
+    # call_a4_prequant input validation (shape, dtype, contiguity, cross-device).
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q.long(), x_sf, ids, wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q.t().contiguous().t(), x_sf, ids, wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf.long(), ids, wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf.to("meta"), ids, wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids.long(), wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids[:, :-1].contiguous(), wts[:, :-1].contiguous())
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids.to("meta"), wts)
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids, wts.bfloat16())
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids, wts.t().contiguous().t())
+    with pytest.raises(ValueError):
+        stub.call_a4_prequant(x_q, x_sf, ids, wts.to("meta"))
+
+
+@pytest.mark.parametrize(
+    "hidden,top_k,expected_cols,num_experts",
+    [(2560, 10, 768, 512), (2048, 8, 608, 256), (2560, 9, 768, 512)],
+)
+@pytest.mark.parametrize("rows", [0, 37, 130])
+def test_pack_unpack_a4_routes_cpu_bit_exact(rows, hidden, top_k, expected_cols, num_experts):
+    gen = torch.Generator(device="cpu").manual_seed(777 + rows + hidden + top_k)
+    x_q = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 8), generator=gen, dtype=torch.int32)
+    x_sf = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 64), generator=gen, dtype=torch.int32)
+    ids = torch.randint(0, num_experts, (rows, top_k), generator=gen, dtype=torch.int32)
+    if rows > 0:
+        ids[-1].fill_(-1)
+    wts = torch.randn((rows, top_k), generator=gen, dtype=torch.float32)
+
+    packed = pack_a4_routes(x_q, x_sf, ids, wts)
+    assert packed.shape == (rows, expected_cols)
+    assert packed.dtype is torch.bfloat16
+    assert packed.is_contiguous()
+    used_i32 = hidden // 8 + hidden // 64 + 2 * top_k
+    total_i32 = expected_cols // 2
+    if rows > 0 and total_i32 > used_i32:
+        # Trailing alignment words are deterministically zeroed.
+        assert torch.equal(
+            packed.view(torch.int32)[:, used_i32:],
+            torch.zeros((rows, total_i32 - used_i32), dtype=torch.int32),
+        )
+    out_q, out_sf, out_ids, out_wts = unpack_a4_routes(packed, hidden=hidden, top_k=top_k)
+    assert torch.equal(out_q, x_q)
+    assert torch.equal(out_sf, x_sf)
+    assert torch.equal(out_ids, ids)
+    assert torch.equal(out_wts.view(torch.int32), wts.view(torch.int32))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize(
+    "hidden,top_k,expected_cols,num_experts",
+    [(2560, 10, 768, 512), (2048, 8, 608, 256)],
+)
+@pytest.mark.parametrize("rows", [0, 130, 1024, 2048])
+def test_pack_unpack_a4_routes_cuda_bit_exact_and_graph_replay(
+    rows, hidden, top_k, expected_cols, num_experts
+):
+    dev = _require_cuda()
+    gen = torch.Generator(device="cpu").manual_seed(888 + rows + hidden)
+    x_q_cpu = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 8), generator=gen, dtype=torch.int32)
+    x_sf_cpu = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 64), generator=gen, dtype=torch.int32)
+    ids_cpu = torch.randint(0, num_experts, (rows, top_k), generator=gen, dtype=torch.int32)
+    wts_cpu = torch.randn((rows, top_k), generator=gen, dtype=torch.float32)
+    if rows > 0:
+        ids_cpu[0, 0] = -1
+        wts_cpu[0, 0] = -0.0
+
+    ref_packed = pack_a4_routes(x_q_cpu, x_sf_cpu, ids_cpu, wts_cpu)
+    x_q, x_sf, ids, wts = x_q_cpu.to(dev), x_sf_cpu.to(dev), ids_cpu.to(dev), wts_cpu.to(dev)
+
+    if rows == 0:
+        packed_empty = pack_a4_routes(x_q, x_sf, ids, wts)
+        assert packed_empty.shape == (0, expected_cols)
+        eq, esf, ei, ew = unpack_a4_routes(packed_empty, hidden=hidden, top_k=top_k)
+        assert (eq.shape, esf.shape, ei.shape, ew.shape) == (
+            (0, hidden // 8),
+            (0, hidden // 64),
+            (0, top_k),
+            (0, top_k),
+        )
+        return
+
+    # Verify odd-row contiguous slices (e.g. top_k=10 -> 40B stride -> 8B pointer offset).
+    if rows == 130:
+        p_slice = pack_a4_routes(x_q[1:], x_sf[1:], ids[1:], wts[1:])
+        uq, usf, ui, uw = unpack_a4_routes(p_slice, hidden=hidden, top_k=top_k)
+        assert torch.equal(uq, x_q[1:])
+        assert torch.equal(usf, x_sf[1:])
+        assert torch.equal(ui, ids[1:])
+        assert torch.equal(uw.view(torch.int32), wts[1:].view(torch.int32))
+
+    def roundtrip(q, sf, i, w):
+        packed = pack_a4_routes(q, sf, i, w)
+        return (packed, *unpack_a4_routes(packed, hidden=hidden, top_k=top_k))
+
+    compiled = torch.compile(roundtrip, fullgraph=True)
+    packed, out_q, out_sf, out_ids, out_wts = compiled(x_q, x_sf, ids, wts)
+    assert packed.shape == (rows, expected_cols)
+    assert torch.equal(packed.cpu().view(torch.uint16), ref_packed.view(torch.uint16))
+    assert torch.equal(out_q, x_q)
+    assert torch.equal(out_sf, x_sf)
+    assert torch.equal(out_ids, ids)
+    assert torch.equal(out_wts.view(torch.int32), wts.view(torch.int32))
+
+    # Verify CUDA graph capture + 2x replay with mutated inputs, poisoned outputs, and zero steady-state allocs.
+    q_buf, sf_buf, ids_buf, wts_buf = x_q.clone(), x_sf.clone(), ids.clone(), wts.clone()
+    stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(stream):
+        _ = compiled(q_buf, sf_buf, ids_buf, wts_buf)
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(graph, stream=stream):
+                g_packed, g_q, g_sf, g_ids, g_wts = compiled(q_buf, sf_buf, ids_buf, wts_buf)
+        stream.synchronize()
+
+        for step in range(2):
+            sg = torch.Generator(device="cpu").manual_seed(2100 + rows + hidden + step * 53)
+            nq = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 8), generator=sg, dtype=torch.int32)
+            nsf = torch.randint(-2**31, 2**31 - 1, (rows, hidden // 64), generator=sg, dtype=torch.int32)
+            ni = torch.randint(0, num_experts, (rows, top_k), generator=sg, dtype=torch.int32)
+            nw = torch.randn((rows, top_k), generator=sg, dtype=torch.float32)
+            q_buf.copy_(nq.to(dev))
+            sf_buf.copy_(nsf.to(dev))
+            ids_buf.copy_(ni.to(dev))
+            wts_buf.copy_(nw.to(dev))
+            for tensor in (g_packed, g_q, g_sf, g_ids, g_wts):
+                tensor.view(torch.uint8).zero_()
+            torch.cuda.synchronize(dev)
+            mem_before = torch.cuda.memory_allocated(dev)
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            assert torch.cuda.memory_allocated(dev) == mem_before
+            expected_packed = pack_a4_routes(nq, nsf, ni, nw)
+            assert torch.equal(g_packed.cpu().view(torch.uint16), expected_packed.view(torch.uint16))
+            assert torch.equal(g_q, q_buf)
+            assert torch.equal(g_sf, sf_buf)
+            assert torch.equal(g_ids, ids_buf)
+            assert torch.equal(g_wts.view(torch.int32), wts_buf.view(torch.int32))
+    finally:
+        stream.synchronize()
+        graph.reset()

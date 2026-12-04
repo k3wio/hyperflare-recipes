@@ -536,11 +536,43 @@ def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_bac
 
 @pytest.mark.parametrize("cap,expect_replicated", [((12, 0), True), ((12, 1), False), ((10, 3), False)])
 def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expect_replicated):
+    from types import SimpleNamespace
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.moe import QwenMoeWeights, SharedExpertWeights
     from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: cap)
+
+    replicated_calls = []
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load",
+        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+    )
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load_replicated",
+        classmethod(
+            lambda cls, loader, layer, *, gate=None: (
+                replicated_calls.append((layer, gate)) or SimpleNamespace(replicated=True, gate=gate)
+            )
+        ),
+    )
+    fake_loader = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        shard=TensorParallelShard(0, 2),
+        force_moe_decode_a16=True,
+        load_tensor=lambda name: f"tensor:{name}",
+        load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+    )
+    moe_w = QwenMoeWeights.load(fake_loader, 1)
+    assert (moe_w.shared_replicated is not None) is expect_replicated
+    assert len(replicated_calls) == int(expect_replicated)
+
+    # Layer 0 never loads replicated shared_expert even on SM120.
+    moe_w0 = QwenMoeWeights.load(fake_loader, 0)
+    assert moe_w0.shared_replicated is None
 
     gdn_loader = object.__new__(QwenWeightLoader)
     gdn_loader.geometry = QWEN38_GEOMETRY
@@ -551,3 +583,108 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
     gdn_loader.linear_format = lambda name: "bfloat16"
     gdn_projs = gdn_loader.load_gdn_projections("model.language_model.layers.1.linear_attn")
     assert ("in_proj_ba_replicated" in gdn_projs) is expect_replicated
+
+
+def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.decoder import _layer_att_pack_mode
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.moe import PreparedQwenMoe, QwenMoeWeights, SharedExpertWeights
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load",
+        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+    )
+    replicated_calls = []
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load_replicated",
+        classmethod(
+            lambda cls, loader, layer, *, gate=None: (
+                replicated_calls.append(layer) or SimpleNamespace(replicated=True, gate=gate)
+            )
+        ),
+    )
+
+    def make_moe_loader(*, device=torch.device("cuda", 0), world=2, a16=True):
+        return SimpleNamespace(
+            geometry=QWEN38_GEOMETRY,
+            device=device,
+            shard=TensorParallelShard(0, world),
+            force_moe_decode_a16=a16,
+            load_tensor=lambda name: f"tensor:{name}",
+            load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+        )
+
+    # Tiered MoE offload disables shared_replicated even on SM120.
+    tiered = SimpleNamespace(load_or_ingest=lambda layer, fn, device=None: f"tiered:{layer}")
+    assert QwenMoeWeights.load(make_moe_loader(), 1, tiered_packer=tiered).shared_replicated is None
+    # force_moe_decode_a16=False disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(a16=False), 1).shared_replicated is None
+    # TP1 disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(world=1), 1).shared_replicated is None
+    # CPU device disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(device=torch.device("cpu")), 1).shared_replicated is None
+    # Explicit include_replicated_shared=False disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(), 1, include_replicated_shared=False).shared_replicated is None
+    assert replicated_calls == []
+
+    # SharedExpertWeights.load_replicated rejects invalid layer indices.
+    monkeypatch.undo()
+    bound_loader = make_moe_loader()
+    for bad_layer in (-1, QWEN38_GEOMETRY.num_hidden_layers, True):
+        with pytest.raises(ValueError, match="decoder layer"):
+            SharedExpertWeights.load_replicated(bound_loader, bad_layer)
+
+    # PreparedQwenMoe.local_shared_runtime raises RuntimeError when local_shared is None.
+    stub_moe = object.__new__(PreparedQwenMoe)
+    stub_moe.local_shared = None
+    with pytest.raises(RuntimeError, match="local_shared_runtime"):
+        stub_moe.local_shared_runtime(torch.zeros((4, 2560), dtype=torch.bfloat16))
+
+    # load_gdn_projections fail-closed gates: TP1, CPU, non-BF16 ba_formats, include_replicated_ba=False.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+
+    def make_gdn_loader(*, device=torch.device("cuda", 0), world=2, ba_fmt="bfloat16"):
+        ldr = object.__new__(QwenWeightLoader)
+        ldr.geometry = QWEN38_GEOMETRY
+        ldr.shard = TensorParallelShard(0, world)
+        ldr.device = device
+        ldr.load_linear_group = lambda names, row_ranges=None: ("group", names, row_ranges)
+        ldr.load_linear = lambda name, columns=None: ("linear", name, columns)
+        ldr.linear_format = lambda name: ba_fmt
+        return ldr
+
+    prefix = "model.language_model.layers.1.linear_attn"
+    assert "in_proj_ba_replicated" not in make_gdn_loader(world=1).load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader(device=torch.device("cpu")).load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader(ba_fmt="mxfp8").load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=False)
+    assert "in_proj_ba_replicated" in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=True)
+
+    # _layer_att_pack_mode falls back to "bf16" if in_proj_ba_replicated is not BF16.
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    fake_qkvz = object.__new__(MXFP8LinearWeight)
+    non_bf16_ba = {
+        "in_proj_qkvz": fake_qkvz,
+        "in_proj_ba": torch.zeros((48, 2560), dtype=torch.bfloat16),
+        "in_proj_ba_replicated": torch.zeros((96, 2560), dtype=torch.float16),
+    }
+    assert (
+        _layer_att_pack_mode(
+            non_bf16_ba,
+            is_qsa=False,
+            att_input_encoded=object(),
+            att_mxfp8_buffers=(object(), object()),
+            att_mxfp8_ba_buffers=(object(), object()),
+            world_size=2,
+            hidden_size=2560,
+            ba_full_cols=96,
+        )
+        == "bf16"
+    )

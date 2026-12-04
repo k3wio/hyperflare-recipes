@@ -584,11 +584,14 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, tokens: int, cache_dir:
         assert pipe_decoder.row_shard_dma is expect_row_shard
         assert pipe_decoder.shard_tokens == (tokens // (2 * world) if expect_row_shard else 0)
         if expect_row_shard:
-            # verification=True disables allow_triton_gate, keeping attention AllGathers in BF16
-            # and every hyperconnection gate on the non-Triton b12x path.
+            # verification=True disables allow_triton_gate, keeping attention AllGathers in BF16,
+            # hyperconnection gates on the non-Triton b12x path, and FFN gathers on bf16_routes
+            # with local_shared disabled even when weights carry a4_prefill + shared_replicated.
             assert [pack.mode for pack in pipe_decoder.row_shard_att_pack] == ["bf16"] * 5
             assert pipe_decoder.ba_col_offset_i32 is None
             assert all(layer[0].gate.implementation is None for layer in pipe_decoder.layers)
+            assert pipe_decoder.row_shard_ffn_pack == ["bf16_routes"] * 5
+            assert all(layer[3].local_shared is None for layer in pipe_decoder.layers)
         assert all(layer[3].experts.plan.query.reserve_sms == 2 for layer in pipe_decoder.layers)
         s = pipe_decoder.state
         pipe_decoder.capture_context(
@@ -840,3 +843,382 @@ def test_qwen38_pipelined_prefill_matches_unpipelined_tp2(tokens):
         )
         assert errors.empty(), errors.get()
 
+
+def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_queue):
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.expanduser("~/.triton/cache"))
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_dir, f"inductor_{rank}")
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    store = dist.FileStore(os.path.join(cache_dir, "store"), world)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world)
+    group = dist.group.WORLD
+
+    from hyperflare_recipes.components.collectives import (
+        create_all_gather_runtime,
+        create_all_reduce_runtime,
+        create_dma_all_reduce_runtime,
+    )
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.attention import QSAState, RotaryTables
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch, PreparedDecoder
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.readiness import ReadinessTimings
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    tokens, context, num_pages, slots = 4096, 16384, 256, 4
+    collective = dma_rt = vocab_rt = qsa_gather_rt = table = None
+    sessions = []
+    try:
+        coordinator = CollectivePreparation(group)
+        shard = TensorParallelShard(rank, world)
+        weights = _make_mini_model_weights(device, shard, num_layers=4, a4_prefill_layers=(1, 2))
+        local_ba = weights.layers[1].attention["in_proj_ba"].cpu()
+        gathered_ba = [torch.empty_like(local_ba) for _ in range(world)]
+        dist.all_gather(gathered_ba, local_ba, group=group)
+        weights.layers[1].attention["in_proj_ba_replicated"] = torch.cat(gathered_ba, dim=0).contiguous().to(device)
+
+        collective = create_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=2560)
+        dma_rt = create_dma_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=2560)
+        vocab_rt = create_all_gather_runtime(group, device, max_rows=1, columns=248320)
+        qsa_gather_rt = create_all_gather_runtime(group, device, max_rows=tokens // world, columns=1024 * world)
+
+        table = _make_synthetic_ple_table(device, tokens=tokens)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        table.sequence = sequence
+        table.timings = ReadinessTimings.allocate(frame, 1)
+        rotary = RotaryTables.allocate(weights.tree.config.text_config, context, device)
+        expect_row_shard = torch.cuda.get_device_capability(device) == (12, 0)
+
+        def rel_l2(actual, expected):
+            return (
+                (actual.float() - expected.float()).norm()
+                / expected.float().norm().clamp_min(1e-6)
+            ).item()
+
+        def setup_request(req, inp, pool, qsa_st, *, reset, live_len, token_values):
+            if reset:
+                pool.backing.zero_()
+                qsa_st.main_k_cache.zero_()
+                qsa_st.main_v_cache.zero_()
+                qsa_st.compressed_k_cache.zero_()
+                qsa_st.raw_k_ring.zero_()
+                qsa_st.raw_logical_positions.fill_(-1)
+                qsa_st.raw_rope_positions.fill_(-1)
+                qsa_st.raw_interval_start_positions.fill_(-1)
+                req.status[0] = 1
+                req.generation[0] = 3
+                req.consumed_tokens[0] = 0
+                req.pending_token[0] = -1
+                req.ple_history.fill_(248044)
+            inp.request_state_rows.zero_()
+            inp.request_state_rows[0, 0] = 1
+            inp.row_slot_ids.fill_(-1)
+            inp.row_slot_ids[0] = 0
+            inp.row_generations.zero_()
+            inp.row_generations[0] = 3
+            inp.live_rows[0] = 1 if live_len > 0 else 0
+            inp.query_lengths.zero_()
+            inp.query_lengths[0] = live_len
+            inp.token_ids.fill_(248044)
+            inp.prefill_positions.zero_()
+            inp.page_tables.fill_(-1)
+            if live_len > 0:
+                inp.token_ids[:live_len].copy_(token_values[:live_len])
+                pos = torch.arange(0, live_len, dtype=torch.int64, device=device)
+                inp.prefill_positions[:live_len].copy_(pos[:, None].expand(-1, 3))
+                pages = (live_len + 63) // 64
+                inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+
+        def snapshot_state(req, pool, qsa_st):
+            return (
+                req.consumed_tokens.clone(),
+                req.pending_token.clone(),
+                req.ple_history.clone(),
+                pool.backing.clone(),
+                qsa_st.main_k_cache.clone(),
+                qsa_st.main_v_cache.clone(),
+                qsa_st.compressed_k_cache.clone(),
+                qsa_st.raw_k_ring.clone(),
+                qsa_st.raw_logical_positions.clone(),
+                qsa_st.raw_rope_positions.clone(),
+                qsa_st.raw_interval_start_positions.clone(),
+            )
+
+        def restore_state(req, pool, qsa_st, snap):
+            consumed_t, pending_t, ple_hist, backing, mk, mv, ck, rk, rlp, rrp, risp = snap
+            req.consumed_tokens.copy_(consumed_t)
+            req.pending_token.copy_(pending_t)
+            req.ple_history.copy_(ple_hist)
+            pool.backing.copy_(backing)
+            qsa_st.main_k_cache.copy_(mk)
+            qsa_st.main_v_cache.copy_(mv)
+            qsa_st.compressed_k_cache.copy_(ck)
+            qsa_st.raw_k_ring.copy_(rk)
+            qsa_st.raw_logical_positions.copy_(rlp)
+            qsa_st.raw_rope_positions.copy_(rrp)
+            qsa_st.raw_interval_start_positions.copy_(risp)
+
+        # Verify verification=True disables both MXFP8 and A4/local_shared paths even with a4_prefill weights.
+        if expect_row_shard:
+            v_pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=0, world_size=world)
+            v_req = DeviceRequestState.allocate(device, capacity=slots)
+            v_in = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+            v_cache = {3: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=0, kv_heads=1)}
+            v_comp = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+            v_state = PreparedDecoderState(
+                v_in, v_req, v_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False
+            )
+            v_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
+            with RecordedPreparationSession(
+                device=device,
+                checkpoint="test_a4_ver_check",
+                workload_schema="test_a4_ver_check",
+                numerical_policy="default",
+                coordinator=coordinator,
+                autotune_effort="off",
+            ) as v_sess:
+                v_arena = ScratchArena(device, overlap=True)
+                v_sess.register_scratch(v_arena)
+                v_dec = PreparedDecoder(
+                    weights, v_scratch, v_state, v_cache, rotary, table, v_arena,
+                    v_comp, frame, sequence, session=v_sess, name="a4_ver_check",
+                    max_cache_pages=num_pages, sample=True, verification=True,
+                    runtime=dma_rt, barrier_runtime=collective, vocabulary_runtime=vocab_rt,
+                    qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
+                )
+                assert [pack.mode for pack in v_dec.row_shard_att_pack] == ["bf16"] * 4
+                assert v_dec.row_shard_ffn_pack == ["bf16_routes"] * 4
+                assert all(layer[3].local_shared is None for layer in v_dec.layers)
+            del v_dec, v_arena, v_scratch, v_state, v_comp, v_cache, v_in, v_req, v_pool
+
+        for mode_label, sample in (("cache_only", False), ("single_row_tail", True)):
+            def build_pair(overlap: bool, tag: str):
+                pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=0, world_size=world)
+                requests = DeviceRequestState.allocate(device, capacity=slots)
+                inputs = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+                cache = {3: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=0, kv_heads=1)}
+                completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+                state = PreparedDecoderState(
+                    inputs, requests, pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False
+                )
+                scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
+                sess = RecordedPreparationSession(
+                    device=device,
+                    checkpoint=f"test_a4_{mode_label}_{tag}",
+                    workload_schema=f"test_a4_{mode_label}_{tag}",
+                    numerical_policy="default",
+                    coordinator=coordinator,
+                    autotune_effort="off",
+                )
+                sess.__enter__()
+                sessions.append(sess)
+                arena = ScratchArena(device, overlap=overlap)
+                sess.register_scratch(arena)
+                dec = PreparedDecoder(
+                    weights, scratch, state, cache, rotary, table, arena,
+                    completion, frame, sequence, session=sess, name=f"a4_{mode_label}_{tag}",
+                    max_cache_pages=num_pages, sample=sample, verification=False,
+                    runtime=dma_rt, barrier_runtime=collective, vocabulary_runtime=vocab_rt,
+                    qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
+                )
+                if overlap and expect_row_shard:
+                    # Confirm all A4 row-sharded layers share one local_shared scratch buffer.
+                    assert (
+                        dec.layers[1][3].local_shared.scratch.gate_up.data_ptr()
+                        == dec.layers[2][3].local_shared.scratch.gate_up.data_ptr()
+                    )
+                dec.functional(session=sess)
+                dec.release_outputs()
+                sess.tune(show_progress=False)
+                arena.release_preparation()
+                final_cache = {3: cache[3].resize_pages_for_preparation(num_pages)}
+                dec.layers[3][1].rebind_pages_for_preparation(final_cache[3])
+                return dec, requests, inputs, pool, final_cache[3]
+
+            ref_dec, ref_req, ref_in, ref_pool, ref_qsa = build_pair(False, "ref")
+            pipe_dec, pipe_req, pipe_in, pipe_pool, pipe_qsa = build_pair(True, "pipe")
+            assert pipe_dec.pipelined_prefill is True
+            assert pipe_dec.row_shard_dma is expect_row_shard
+            if sample:
+                assert pipe_dec.last_layer_single_row_tail is True
+                assert pipe_dec.last_layer_cache_only is False
+            else:
+                assert pipe_dec.last_layer_cache_only is True
+                assert pipe_dec.last_layer_single_row_tail is False
+            if expect_row_shard:
+                assert [pack.mode for pack in pipe_dec.row_shard_att_pack] == [
+                    "bf16",
+                    "mxfp8_ba",
+                    "mxfp8",
+                    "mxfp8",
+                ]
+                assert pipe_dec.ba_col_offset_i32 is not None
+                assert pipe_dec.layers[0][0].gate.implementation != "triton_bptr_4acc_mxfp8_packed"
+                assert all(
+                    pipe_dec.layers[i][0].gate.implementation == "triton_bptr_4acc_mxfp8_packed"
+                    for i in (1, 2, 3)
+                )
+                assert pipe_dec.row_shard_ffn_pack == ["bf16_routes", "a4_routes", "a4_routes", "bf16_routes"]
+
+            pipe_logits_out = (
+                torch.empty((1, 248320), dtype=torch.bfloat16, device=device) if sample else None
+            )
+            fwd_cache = ForwardCache(
+                namespace=f"test_a4_{mode_label}_{tokens}",
+                device=device,
+                root=os.path.join(cache_dir, f"aot_{mode_label}"),
+                compile_workers=1,
+            )
+            compiled_pipe = fwd_cache.prepare_many(
+                {"pipe": partial(_run_decoder_logits, pipe_dec, pipe_logits_out)},
+                {"pipe": (f"pipe_{mode_label}", tokens)},
+                coordinator=coordinator,
+            )["pipe"]
+
+            stream = torch.cuda.Stream(device=device)
+            dist.barrier(group)
+            with torch.cuda.stream(stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    compiled_pipe()
+                stream.synchronize()
+
+            try:
+                scenarios = [
+                    ("active_2500", True, 2500, 4321),
+                    ("active_3100", True, 3100, 5678),
+                    ("inactive_zero", False, 0, 9999),
+                ]
+                for step_label, reset, live_len, seed in scenarios:
+                    tok_vals = torch.randint(
+                        10, 50000, (tokens,), generator=torch.Generator(device="cpu").manual_seed(seed),
+                        dtype=torch.int64,
+                    ).to(device)
+                    setup_request(
+                        ref_req, ref_in, ref_pool, ref_qsa, reset=reset, live_len=live_len, token_values=tok_vals
+                    )
+                    setup_request(
+                        pipe_req, pipe_in, pipe_pool, pipe_qsa, reset=reset, live_len=live_len, token_values=tok_vals
+                    )
+                    pre_ref = snapshot_state(ref_req, ref_pool, ref_qsa)
+                    pre_pipe = snapshot_state(pipe_req, pipe_pool, pipe_qsa)
+
+                    if live_len == 0:
+                        if pipe_logits_out is not None:
+                            pipe_logits_out.fill_(float("nan"))
+                        torch.cuda.synchronize(device)
+                        mem_before = torch.cuda.memory_allocated(device)
+                        dist.barrier(group)
+                        with torch.cuda.stream(stream):
+                            graph.replay()
+                        stream.synchronize()
+                        assert torch.cuda.memory_allocated(device) == mem_before
+                        post_pipe = snapshot_state(pipe_req, pipe_pool, pipe_qsa)
+                        for pre_t, post_t in zip(pre_pipe, post_pipe, strict=True):
+                            assert torch.equal(post_t, pre_t), (
+                                f"{mode_label}/{step_label}: inactive replay mutated persistent state"
+                            )
+                        continue
+
+                    dist.barrier(group)
+                    with torch.cuda.stream(stream):
+                        _, ref_logits_2, _, _ = ref_dec(ref_dec.state.begin_runtime())
+                    stream.synchronize()
+                    ref_conv_2 = {l: ref_pool.gdn[l].convolution[1].clone() for l in (1, 2)}
+                    ref_rec_2 = {l: ref_pool.gdn[l].recurrent[1].clone() for l in (1, 2)}
+                    ref_comp_k_2 = ref_qsa.compressed_k_cache.clone()
+
+                    restore_state(ref_req, ref_pool, ref_qsa, pre_ref)
+                    setup_request(
+                        ref_req, ref_in, ref_pool, ref_qsa, reset=False, live_len=live_len, token_values=tok_vals
+                    )
+                    dist.barrier(group)
+                    with torch.cuda.stream(stream):
+                        _, ref_logits, _, _ = ref_dec(ref_dec.state.begin_runtime())
+                    stream.synchronize()
+
+                    if pipe_logits_out is not None:
+                        pipe_logits_out.fill_(float("nan"))
+                    torch.cuda.synchronize(device)
+                    mem_before = torch.cuda.memory_allocated(device)
+                    dist.barrier(group)
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+                    stream.synchronize()
+                    assert torch.cuda.memory_allocated(device) == mem_before
+                    pipe_logits = pipe_logits_out
+
+                    for layer_idx, conv_tol, rec_tol in ((1, 6e-2, 1e-1), (2, 1.1e-1, 1.6e-1)):
+                        conv_ref = ref_pool.gdn[layer_idx].convolution[1]
+                        conv_pipe = pipe_pool.gdn[layer_idx].convolution[1]
+                        conv_repeat = rel_l2(ref_conv_2[layer_idx], conv_ref)
+                        conv_rel = rel_l2(conv_pipe, conv_ref)
+                        assert conv_rel <= min(0.15, max(conv_tol, 2.5 * conv_repeat)), (
+                            f"{mode_label}/{step_label} L{layer_idx} conv rel={conv_rel:.6f} (repeat={conv_repeat:.6f})"
+                        )
+                        rec_ref = ref_pool.gdn[layer_idx].recurrent[1]
+                        rec_pipe = pipe_pool.gdn[layer_idx].recurrent[1]
+                        rec_repeat = rel_l2(ref_rec_2[layer_idx], rec_ref)
+                        rec_rel = rel_l2(rec_pipe, rec_ref)
+                        assert rec_rel <= min(0.20, max(rec_tol, 2.5 * rec_repeat)), (
+                            f"{mode_label}/{step_label} L{layer_idx} rec rel={rec_rel:.6f} (repeat={rec_repeat:.6f})"
+                        )
+
+                    assert torch.equal(pipe_qsa.raw_logical_positions, ref_qsa.raw_logical_positions)
+                    assert torch.equal(pipe_qsa.raw_rope_positions, ref_qsa.raw_rope_positions)
+                    assert torch.equal(pipe_qsa.raw_interval_start_positions, ref_qsa.raw_interval_start_positions)
+                    c_repeat = rel_l2(ref_comp_k_2, ref_qsa.compressed_k_cache)
+                    c_rel = rel_l2(pipe_qsa.compressed_k_cache, ref_qsa.compressed_k_cache)
+                    assert c_rel <= min(0.15, max(1.3e-1, 2.5 * c_repeat)), (
+                        f"{mode_label}/{step_label}: compressed_k_cache rel={c_rel:.6f} (repeat={c_repeat:.6f})"
+                    )
+                    if sample:
+                        assert torch.isfinite(pipe_logits).all()
+                        local_logits = pipe_logits.cpu()
+                        gathered_logits = [torch.empty_like(local_logits) for _ in range(world)]
+                        dist.all_gather(gathered_logits, local_logits, group=group)
+                        assert torch.equal(gathered_logits[0], gathered_logits[1]), (
+                            f"{mode_label}/{step_label}: TP ranks diverged"
+                        )
+                        logit_repeat = rel_l2(ref_logits_2, ref_logits)
+                        logit_rel = rel_l2(pipe_logits, ref_logits)
+                        assert logit_rel <= min(0.20, max(1.5e-1, 2.5 * logit_repeat)), (
+                            f"{mode_label}/{step_label}: logits rel={logit_rel:.6f} (repeat={logit_repeat:.6f})"
+                        )
+            finally:
+                stream.synchronize()
+                graph.reset()
+    except BaseException as exc:  # noqa: BLE001
+        error_queue.put((rank, repr(exc)))
+        raise
+    finally:
+        for active in reversed(sessions):
+            active.__exit__(None, None, None)
+        if table is not None:
+            table.close()
+        for rt in (qsa_gather_rt, vocab_rt, dma_rt, collective):
+            if rt is not None:
+                rt.close()
+        dist.destroy_process_group()
+
+
+def test_qwen38_pipelined_prefill_a4_terminal_qsa_branches_tp2():
+    """Verify A4-packed row-sharded MoE + overlapped local shared_expert into cache_only and single_row_tail QSA."""
+    _requires_tp2()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ctx = mp.get_context("spawn")
+        errors = ctx.Queue()
+        mp.spawn(
+            _tp2_a4_terminal_qsa_worker,
+            args=(2, tmpdir, errors),
+            nprocs=2,
+            join=True,
+        )
+        assert errors.empty(), errors.get()

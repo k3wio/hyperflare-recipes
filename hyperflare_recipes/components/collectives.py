@@ -927,8 +927,9 @@ class ConcurrentGatherShards:
         _start_gather_shards(send, output, deps, self.gather.handle, self.stream_handle)
         return PendingGatherShards(send, output, deps)
 
-    def finish(self, pending, dependency):
-        _join_gather_shards(pending.source, pending.output, pending.dependencies, dependency, self.stream_handle)
+    def finish(self, pending, dependency, *, dependencies=()):
+        deps = pending.dependencies if not dependencies else [*pending.dependencies, *dependencies]
+        _join_gather_shards(pending.source, pending.output, deps, dependency, self.stream_handle)
         return pending.output
 
 

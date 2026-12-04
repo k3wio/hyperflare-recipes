@@ -569,6 +569,34 @@ def test_concurrent_gather_shards_dispatches_roce_exec(monkeypatch, prepared):
     assert runtime.calls == [("gather_shards", (2, 8), (8, 8))]
 
 
+def test_concurrent_gather_shards_finish_appends_extra_dependencies(monkeypatch):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PendingGatherShards
+
+    recorded = []
+    monkeypatch.setattr(
+        collectives,
+        "_join_gather_shards",
+        lambda src, out, deps, dep, stream: recorded.append((src, out, list(deps), dep, stream)),
+    )
+    cgs = object.__new__(ConcurrentGatherShards)
+    cgs.stream_handle = 41
+    src = torch.zeros((2, 8), dtype=torch.bfloat16)
+    out = torch.zeros((4, 8), dtype=torch.bfloat16)
+    d0 = torch.zeros((1,), dtype=torch.bfloat16)
+    d1 = torch.zeros((1,), dtype=torch.bfloat16)
+    d2 = torch.zeros((1,), dtype=torch.bfloat16)
+    pending = PendingGatherShards(src, out, [d0])
+
+    assert cgs.finish(pending, d1) is out
+    assert cgs.finish(pending, d1, dependencies=(d2,)) is out
+    assert pending.dependencies == [d0]
+    assert recorded == [
+        (src, out, [d0], d1, 41),
+        (src, out, [d0, d2], d1, 41),
+    ]
+
+
 def test_prepared_all_to_all_fits_single_rank_dispatch_and_fx(prepared_dma):
     from torch.fx.experimental.proxy_tensor import make_fx
     from hyperflare_recipes.components.collectives import PreparedAllToAll
