@@ -153,6 +153,10 @@ class PreparedHyperconnection:
         runtime=None,
         coordinator=None,
         allow_triton_gate: bool = False,
+        emit_mxfp8: bool = False,
+        mxfp8_pack_bf16_cols: int = 0,
+        emit_bf16_with_mxfp8: bool = True,
+        zero_mxfp8_tail: bool = True,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -176,6 +180,9 @@ class PreparedHyperconnection:
             raise ValueError("sharded hyperconnections require a matching TP collective")
         if sharded != (scratch.gate_logits is not None):
             raise ValueError("sharded hyperconnections require separate reduced-logit storage")
+        if emit_mxfp8 and sharded:
+            raise ValueError("sharded hyperconnections do not support MXFP8-packed gate output")
+        self.emit_mxfp8 = bool(emit_mxfp8)
         caps = hc.Caps(device=device, max_tokens=self.tokens, hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         self.plans = {}
         self.bindings = {}
@@ -217,7 +224,9 @@ class PreparedHyperconnection:
         else:
             self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
-                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate)
+                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
+                emit_mxfp8=self.emit_mxfp8, mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
+                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8, zero_mxfp8_tail=zero_mxfp8_tail)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -320,6 +329,24 @@ class PreparedHyperconnection:
         torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
                                                   self.plans["scaled_silu"].handle)
         return self.gate(bottleneck, normalized), injection
+
+    def mix_runtime_mxfp8_packed(self, residual, normalized=None, *, pack_bf16_cols: int):
+        if not self.emit_mxfp8:
+            raise ValueError("PreparedHyperconnection was not prepared with emit_mxfp8=True")
+        if normalized is None:
+            normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
+            torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+                residual, self.norm_gain, normalized, float(self.eps),
+                self.plans["grouped_rmsnorm"].handle, False)
+        projected = self.down(normalized)
+        injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
+        bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
+        torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
+                                                  self.plans["scaled_silu"].handle)
+        mixed, packed = self.gate.call_mxfp8_packed(
+            bottleneck, normalized, pack_bf16_cols=pack_bf16_cols
+        )
+        return mixed, injection, packed
 
     def combine_runtime(self, residual, block_output, injection):
         combined = torch.empty_like(residual)

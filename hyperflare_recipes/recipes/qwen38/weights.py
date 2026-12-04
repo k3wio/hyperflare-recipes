@@ -159,12 +159,12 @@ class QwenWeightLoader(DirectWeightLoader):
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
-    def load_gdn_projections(self, prefix: str) -> dict[str, Weight]:
+    def load_gdn_projections(self, prefix: str, *, include_replicated_ba: bool = True) -> dict[str, Weight]:
         g = self.geometry
         qkv = self.shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
         value = self.shard.partition(g.gdn_v_dim)
         heads = self.shard.partition(g.linear_num_value_heads)
-        return {
+        result = {
             "in_proj_qkvz": self.load_linear_group(
                 (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
                 row_ranges=(*qkv, value)),
@@ -172,6 +172,25 @@ class QwenWeightLoader(DirectWeightLoader):
                 (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
+        ba_formats = {
+            self.linear_format(f"{prefix}.in_proj_b"),
+            self.linear_format(f"{prefix}.in_proj_a"),
+        }
+        if include_replicated_ba and self.shard.world_size > 1 and ba_formats == {"bfloat16"}:
+            import torch
+
+            if self.device.type == "cuda" and torch.cuda.get_device_capability(self.device) == (12, 0):
+                ba_names, ba_ranges = [], []
+                for rank_idx in range(self.shard.world_size):
+                    rank_heads = TensorParallelShard(rank_idx, self.shard.world_size).partition(
+                        g.linear_num_value_heads
+                    )
+                    ba_names.extend((f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"))
+                    ba_ranges.extend((rank_heads, rank_heads))
+                result["in_proj_ba_replicated"] = self.load_linear_group(
+                    tuple(ba_names), row_ranges=tuple(ba_ranges)
+                )
+        return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         g = self.geometry

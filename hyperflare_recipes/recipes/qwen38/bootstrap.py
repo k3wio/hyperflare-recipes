@@ -67,7 +67,12 @@ from ignition.progress import phase
 
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
-from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
+from .decoder import (
+    _PIPELINED_PREFILL_MIN_TOKENS,
+    DecoderScratch,
+    ModelWeights,
+    PreparedDecoder,
+)
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
 from .maintenance import PreparedMaintenance
 from .ple import LookaheadInputs, PLETable
@@ -406,10 +411,18 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         s_active_decode=96, s_active_prefill=128,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
     )
+    spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
+    include_replicated_row_shard = (
+        not config.shard_hyperconnections
+        and config.stream_overlap
+        and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
+        and not spans_hosts
+    )
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
-        tiered_packer=tiered.packer)
+        tiered_packer=tiered.packer,
+        include_replicated_row_shard=include_replicated_row_shard)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache

@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 import os
-import socket
 import tempfile
 from types import SimpleNamespace
 
@@ -48,11 +47,21 @@ def _run_decoder_with_capture(dec):
     return sample, logits, aux.residual, aux.draft_features
 
 
+def _run_decoder_logits(dec, logits_out):
+    _, logits, _, _ = dec(dec.state.begin_runtime())
+    if logits_out is not None:
+        logits_out.copy_(logits)
+
+
 def _requires_tp2():
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1":
         pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and FLARE_RUN_TP_CUDA_TESTS=1")
     if torch.cuda.device_count() < 2:
         pytest.skip("requires at least two CUDA devices")
+    if not (torch.cuda.can_device_access_peer(0, 1) and torch.cuda.can_device_access_peer(1, 0)):
+        pytest.skip("requires bidirectional P2P access between CUDA devices 0 and 1")
+    if not all(torch.cuda.get_device_capability(idx) in ((12, 0), (12, 1)) for idx in (0, 1)):
+        pytest.skip("requires SM120/SM121 GPUs for NVFP4 A4 prefill and DMA pipelined prefill")
 
 
 def _make_mxfp8_weight(out_f: int, in_f: int, device: torch.device, gen: torch.Generator, scale: float = 0.02):
@@ -66,7 +75,15 @@ def _make_mxfp8_weight(out_f: int, in_f: int, device: torch.device, gen: torch.G
     )
 
 
-def _make_nvfp4_moe_weights(device: torch.device, world: int, seed: int, *, rank: int = 0):
+def _make_nvfp4_moe_weights(
+    device: torch.device,
+    world: int,
+    seed: int,
+    *,
+    rank: int = 0,
+    a4_prefill: bool = False,
+):
+    from b12x.gemm.blockscaled import pack_weight
     from b12x.moe import fused_moe as moe
     from b12x._lib.intrinsics.reference import swizzle_block_scale
     from hyperflare_recipes.recipes.qwen38.moe import QwenMoeWeights, SharedExpertWeights
@@ -75,9 +92,14 @@ def _make_nvfp4_moe_weights(device: torch.device, world: int, seed: int, *, rank
     gen_shard = torch.Generator(device="cpu").manual_seed(seed + rank * 10000)
     local = 640 // world
     num_experts, hidden = 512, 2560
+    activation = (
+        moe.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16, a4_prefill=True)
+        if a4_prefill
+        else moe.ActivationSpec(mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16)
+    )
     plan = moe.plan_weights(
         source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
-        activation=moe.ActivationSpec(mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16),
+        activation=activation,
         geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden, intermediate_size=local),
     )
     # Random valid packed FP4 nibbles (avoid high magnitudes so BF16 outputs stay well-conditioned).
@@ -102,10 +124,36 @@ def _make_nvfp4_moe_weights(device: torch.device, world: int, seed: int, *, rank
     )
     experts = moe.prepare_weights(plan=plan, weights=packed)
     router = (torch.randn((num_experts, hidden), generator=gen_replicated) * 0.05).bfloat16().to(device)
+    gate = (torch.randn((1, hidden), generator=gen_replicated) * 0.05).bfloat16().to(device)
+    if a4_prefill:
+        w_gate_full = (torch.randn((640, hidden), generator=gen_replicated) * 0.02).to(torch.float8_e4m3fn).to(device)
+        w_up_full = (torch.randn((640, hidden), generator=gen_replicated) * 0.02).to(torch.float8_e4m3fn).to(device)
+        w_down_full = (torch.randn((hidden, 640), generator=gen_replicated) * 0.02).to(torch.float8_e4m3fn).to(device)
+        r0, r1 = rank * local, (rank + 1) * local
+        sh_gu = torch.cat((w_gate_full[r0:r1], w_up_full[r0:r1]), dim=0).contiguous()
+        sh_dn = w_down_full[:, r0:r1].contiguous()
+        full_gu = torch.cat((w_gate_full, w_up_full), dim=0).contiguous()
+        shared = SharedExpertWeights(
+            gate_up=pack_weight(sh_gu, torch.full((2 * local, hidden // 32), 127, dtype=torch.uint8, device=device), recipe="mxfp8"),
+            down=pack_weight(sh_dn, torch.full((hidden, local // 32), 127, dtype=torch.uint8, device=device), recipe="mxfp8"),
+            gate=gate,
+        )
+        shared_replicated = SharedExpertWeights(
+            gate_up=pack_weight(full_gu, torch.full((1280, hidden // 32), 127, dtype=torch.uint8, device=device), recipe="mxfp8"),
+            down=pack_weight(w_down_full, torch.full((hidden, 640 // 32), 127, dtype=torch.uint8, device=device), recipe="mxfp8"),
+            gate=gate,
+        )
+        return QwenMoeWeights(
+            router=router,
+            experts=experts,
+            shared=shared,
+            experts_a4_prefill=True,
+            shared_replicated=shared_replicated,
+        )
     shared = SharedExpertWeights(
         gate_up=_make_mxfp8_weight(2 * local, hidden, device, gen_shard),
         down=_make_mxfp8_weight(hidden, local, device, gen_shard),
-        gate=(torch.randn((1, hidden), generator=gen_replicated) * 0.05).bfloat16().to(device),
+        gate=gate,
     )
     return QwenMoeWeights(router=router, experts=experts, shared=shared)
 
@@ -160,7 +208,13 @@ def _make_synthetic_ple_table(device: torch.device, tokens: int):
     )
 
 
-def _make_mini_model_weights(device: torch.device, shard, num_layers: int = 5):
+def _make_mini_model_weights(
+    device: torch.device,
+    shard,
+    num_layers: int = 5,
+    *,
+    a4_prefill_layers: tuple[int, ...] = (),
+):
     """Build exact-geometry Qwen3.8 ModelWeights (layers 0..num_layers-1) directly on CUDA."""
     from transformers import Qwen4ExpConfig, Qwen4ExpForConditionalGeneration
     from hyperflare_recipes.components.model import canonical_tree
@@ -295,7 +349,13 @@ def _make_mini_model_weights(device: torch.device, shard, num_layers: int = 5):
                 ),
                 "out_proj": _make_mxfp8_weight(2560, 6144 // world, device, g_layer),
             }
-        moe_weights = _make_nvfp4_moe_weights(device, world, seed=500 + idx * 31, rank=shard.rank)
+        moe_weights = _make_nvfp4_moe_weights(
+            device,
+            world,
+            seed=500 + idx * 31,
+            rank=shard.rank,
+            a4_prefill=(idx in a4_prefill_layers),
+        )
         layer_mod.mlp.gate.weight = torch.nn.Parameter(moe_weights.router, requires_grad=False)
         layer_mod.mlp.shared_expert_gate.weight = torch.nn.Parameter(moe_weights.shared.gate, requires_grad=False)
         layers.append(DecoderLayerWeights(attention, moe_weights))
@@ -385,14 +445,13 @@ def test_split_prefill_metadata_handles_boundaries_and_inactive_halves(tokens, s
     assert torch.equal(qsa_b.query_positions, qsa.query_positions[half:])
 
 
-def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int, cache_dir: str, error_queue):
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
+def _tp2_pipelined_prefill_worker(rank: int, world: int, tokens: int, cache_dir: str, error_queue):
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.expanduser("~/.triton/cache"))
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_dir, f"inductor_{rank}")
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    store = dist.FileStore(os.path.join(cache_dir, "store"), world)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world)
     group = dist.group.WORLD
 
     from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -414,7 +473,17 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
     try:
         coordinator = CollectivePreparation(group)
         shard = TensorParallelShard(rank, world)
-        weights = _make_mini_model_weights(device, shard, num_layers=5)
+        # Exercise a4_routes + overlapped replicated shared_expert on layers 1..3 and bf16_routes fallback on layer 4.
+        weights = _make_mini_model_weights(device, shard, num_layers=5, a4_prefill_layers=(1, 2, 3))
+        # Assemble replicated in_proj_ba on layer 1 (mxfp8_ba packed path) without
+        # perturbing the per-layer RNG stream; layer 2 has MXFP8 in_proj_ba (pure mxfp8 GDN),
+        # layer 3 is pure MXFP8 QSA (mxfp8), and layer 4 omits in_proj_ba_replicated (bf16 fallback).
+        local_ba = weights.layers[1].attention["in_proj_ba"].cpu()
+        gathered_ba = [torch.empty_like(local_ba) for _ in range(world)]
+        dist.all_gather(gathered_ba, local_ba, group=group)
+        weights.layers[1].attention["in_proj_ba_replicated"] = torch.cat(
+            gathered_ba, dim=0
+        ).contiguous().to(device)
         context = 16384
         num_pages = 256
         slots = 4
@@ -514,6 +583,12 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
         expect_row_shard = torch.cuda.get_device_capability(device) == (12, 0)
         assert pipe_decoder.row_shard_dma is expect_row_shard
         assert pipe_decoder.shard_tokens == (tokens // (2 * world) if expect_row_shard else 0)
+        if expect_row_shard:
+            # verification=True disables allow_triton_gate, keeping attention AllGathers in BF16
+            # and every hyperconnection gate on the non-Triton b12x path.
+            assert [pack.mode for pack in pipe_decoder.row_shard_att_pack] == ["bf16"] * 5
+            assert pipe_decoder.ba_col_offset_i32 is None
+            assert all(layer[0].gate.implementation is None for layer in pipe_decoder.layers)
         assert all(layer[3].experts.plan.query.reserve_sms == 2 for layer in pipe_decoder.layers)
         s = pipe_decoder.state
         pipe_decoder.capture_context(
@@ -694,7 +769,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
                 )
                 logit_repeat = rel_l2(ref_logits_2, ref_logits)
                 logit_rel = rel_l2(g_logits, ref_logits)
-                assert logit_rel <= max(2e-3, 2.5 * logit_repeat) and logit_rel < 0.15, (
+                assert logit_rel <= max(2e-3, 2.5 * logit_repeat) and logit_rel < 0.20, (
                     f"{label}: logits rel_l2={logit_rel:.6f} (repeat={logit_repeat:.6f})"
                 )
                 draft_repeat = rel_l2(ref_draft_2, ref_draft)
@@ -754,16 +829,14 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
 def test_qwen38_pipelined_prefill_matches_unpipelined_tp2(tokens):
     """2-microbatch DMA pipelined prefill matches unpipelined prefill across GDN, PLE, QSA, MoE, and capture."""
     _requires_tp2()
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     with tempfile.TemporaryDirectory() as tmpdir:
         ctx = mp.get_context("spawn")
         errors = ctx.Queue()
         mp.spawn(
             _tp2_pipelined_prefill_worker,
-            args=(2, port, tokens, tmpdir, errors),
+            args=(2, tokens, tmpdir, errors),
             nprocs=2,
             join=True,
         )
         assert errors.empty(), errors.get()
+

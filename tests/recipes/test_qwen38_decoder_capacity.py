@@ -532,3 +532,22 @@ def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_bac
     # When neither runtime can run a lossless chunked all-reduce, raise explicitly.
     with pytest.raises(ValueError, match="eligible lossless reduction runtime"):
         make_decoder(compressed, None).functional(session=None)
+
+
+@pytest.mark.parametrize("cap,expect_replicated", [((12, 0), True), ((12, 1), False), ((10, 3), False)])
+def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expect_replicated):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: cap)
+
+    gdn_loader = object.__new__(QwenWeightLoader)
+    gdn_loader.geometry = QWEN38_GEOMETRY
+    gdn_loader.shard = TensorParallelShard(0, 2)
+    gdn_loader.device = torch.device("cuda", 0)
+    gdn_loader.load_linear_group = lambda names, row_ranges=None: ("group", names, row_ranges)
+    gdn_loader.load_linear = lambda name, columns=None: ("linear", name, columns)
+    gdn_loader.linear_format = lambda name: "bfloat16"
+    gdn_projs = gdn_loader.load_gdn_projections("model.language_model.layers.1.linear_attn")
+    assert ("in_proj_ba_replicated" in gdn_projs) is expect_replicated
