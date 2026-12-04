@@ -368,7 +368,10 @@ def test_actual_checkpoint_gdn_and_ple_convolution_use_shared_strided_slots():
                 workspace=workspace,
                 projection_workspace=projection_workspace,
             )
-            assert adapters[mode].workspace.data_ptr() == workspace.data_ptr()
+            if adapters[mode].fused_verify_plan is not None:
+                assert adapters[mode].workspace is None
+            else:
+                assert adapters[mode].workspace.data_ptr() == workspace.data_ptr()
             assert all(
                 projection.workspace is projection_workspace
                 for projection in adapters[mode].projections.values()
