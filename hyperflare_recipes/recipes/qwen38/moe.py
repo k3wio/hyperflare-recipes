@@ -255,10 +255,29 @@ class PreparedQwenMoe:
             scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
             input_encoded=None if (will_concurrent_shared or shard_source is not None) else input_encoded)
         self.accepts_input_encoded = bool(getattr(self.shared, "accepts_input_encoded", False))
+        experts_plan = getattr(weights.experts, "plan", None)
+        if experts_plan is None:
+            staged_weights = getattr(getattr(weights.experts, "runtime", None), "staged_experts_weights", None)
+            experts_plan = getattr(staged_weights, "plan", None)
+        activation_mode = getattr(getattr(experts_plan, "activation", None), "mode", None)
+        # Narrow packed NVFP4 A16 decode experts (rank-local intermediate <= 512)
+        # benefit from two persistent CTAs per SM starting at M=3 to hide GDDR7
+        # latency; M=1..2 stays at 1 CTA/SM where single-wave occupancy is faster.
+        small_m_occupancy = (
+            2
+            if (
+                not prefill
+                and reserve_sms == 0
+                and activation_mode == fused_moe.ActivationMode.A16
+                and weights.experts.intermediate_size <= 512
+                and source.shape[0] >= 3
+            )
+            else None
+        )
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
-            reserve_sms=reserve_sms)
+            reserve_sms=reserve_sms, w4a16_small_m_occupancy=small_m_occupancy)
         self.concurrent_shared = None
         if will_concurrent_shared:
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,

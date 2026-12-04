@@ -742,7 +742,8 @@ class PreparedDecoder:
                     runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
                     emit_mxfp8=attn_emit,
                     a_values=gate_a_values if attn_emit else None,
-                    a_scales=gate_a_scales if attn_emit else None)
+                    a_scales=gate_a_scales if attn_emit else None,
+                    down_consumer_pdl=bool(self.use_fused_gr_allreduce and index >= 2 and self.layer_outputs is None))
                 self.layers.append((attn_hc, attention, None, None))
                 if layer_sharded:
                     from hyperflare_recipes.components.collectives import (
@@ -812,13 +813,15 @@ class PreparedDecoder:
                 runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=attn_emit,
                 a_values=gate_a_values if attn_emit else None,
-                a_scales=gate_a_scales if attn_emit else None)
+                a_scales=gate_a_scales if attn_emit else None,
+                down_consumer_pdl=bool(self.use_fused_gr_allreduce and index >= 2 and self.layer_outputs is None))
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
                 priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
                 runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=mlp_emit,
                 a_values=gate_a_values if mlp_emit else None,
-                a_scales=gate_a_scales if mlp_emit else None)
+                a_scales=gate_a_scales if mlp_emit else None,
+                down_consumer_pdl=bool(self.use_fused_gr_allreduce))
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if is_single_row_tail:
                 if layer_sharded:
@@ -990,12 +993,14 @@ class PreparedDecoder:
         else:
             final_hc_scratch = shard_scratch if self.row_shard_dma else scratch
             final_mixer_runtime = runtime
+        emit_final_mlp_norm = self.sample and not self._single_row_final_mixer
         self.final_mixer = (
             PreparedHyperconnection(language.hyper_connection_mixer,
                 replace(final_hc_scratch.hyperconnection, block_input=final_hc_scratch.hidden),
                 priming_state=final_hc_scratch.residual,
                 session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator,
-                allow_triton_gate=allow_triton_gate)
+                allow_triton_gate=allow_triton_gate,
+                down_consumer_pdl=bool(self.use_fused_gr_allreduce and emit_final_mlp_norm and self.layer_outputs is None))
             if self.sample else None
         )
         if self.row_shard_dma:
@@ -1025,6 +1030,7 @@ class PreparedDecoder:
                 is_single_row_tail = self.last_layer_single_row_tail and index == last_index
                 fused_residual = tail_scratch.residual if is_single_row_tail else layer_scratch.residual
                 fused_runtime = tail_runtime if is_single_row_tail else runtime
+                allow_pdl = int(fused_residual.shape[0]) <= 32
                 attn_fused = PreparedFusedGrAllReduceCombineNorm(
                     fused_residual,
                     runtime=fused_runtime,
@@ -1036,11 +1042,11 @@ class PreparedDecoder:
                     zero_centered=False,
                     emit_norm=True,
                     has_addend=False,
-                    release_dependents=True,
+                    release_dependents=allow_pdl,
                 )
                 emit_mlp_norm = (
                     index != 0
-                    and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers))
+                    and (emit_final_mlp_norm or index + 1 < len(self.layers))
                 )
                 following = (
                     (self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer)
@@ -1057,7 +1063,7 @@ class PreparedDecoder:
                     zero_centered=False,
                     emit_norm=emit_mlp_norm,
                     has_addend=not getattr(moe.experts, "reduces_into_shared", False),
-                    release_dependents=emit_mlp_norm,
+                    release_dependents=(allow_pdl and emit_mlp_norm and self.layer_outputs is None),
                 )
                 self.fused_reductions.append((attn_fused, mlp_fused))
         else:
@@ -1193,6 +1199,11 @@ class PreparedDecoder:
         if self.last_layer_single_row_tail and (len(self.layers) - 1) in draft_config.target_layers:
             raise ValueError("cannot capture context from a single-row final layer")
         self.context_layers = draft_config.target_layers
+        for layer_index in self.context_layers:
+            if layer_index < len(self.fused_reductions):
+                mlp_fused = self.fused_reductions[layer_index][1]
+                if mlp_fused is not None:
+                    mlp_fused.release_dependents = False
         self.context_capture = PreparedContextCapture(metadata,
             self.geometry.hidden_size * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)

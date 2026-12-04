@@ -20,9 +20,65 @@ from hyperflare_recipes.fixtures.hyperconnection_gate import HyperconnectionGate
 from ignition.preparation.triton import warmup_triton
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
-# Bind the fixed SM120 launch configuration to the kernel via a single-Config autotune decorator
+# Bind the fixed SM120 launch configurations via single-Config autotune decorators
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
+_M1_GEMV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _BPTR_4ACC_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
+
+
+@triton.autotune(configs=[_M1_GEMV_CONFIG], key=[])
+@triton.jit
+def _hc_gate_m1_gemv(
+    PROJ,
+    WEIGHT,
+    NORM,
+    OUT,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    BH: tl.constexpr,
+):
+    """Fused M=1 scaled-SiLU + 4-stream HC gate GEMV + stream mean for rank 256 or 320."""
+    h_idx = tl.program_id(0) * BH + tl.arange(0, BH)
+    k256 = tl.arange(0, 256)
+
+    r0 = tl.load(PROJ + k256).to(tl.float32)
+    s0 = (r0 * 0.25).to(tl.bfloat16).to(tl.float32)
+    x0 = (s0 * tl.sigmoid(s0)).to(tl.bfloat16).to(tl.float32)
+
+    total = tl.zeros((BH,), dtype=tl.float32)
+    if R == 320:
+        k64 = tl.arange(0, 64)
+        r1 = tl.load(PROJ + 256 + k64).to(tl.float32)
+        s1 = (r1 * 0.25).to(tl.bfloat16).to(tl.float32)
+        x1 = (s1 * tl.sigmoid(s1)).to(tl.bfloat16).to(tl.float32)
+        for stream in tl.static_range(4):
+            row_w = (stream * H + h_idx).to(tl.int64)
+            w0 = tl.load(
+                WEIGHT + row_w[:, None] * 320 + k256[None, :], cache_modifier=".cs"
+            ).to(tl.float32)
+            w1 = tl.load(
+                WEIGHT + row_w[:, None] * 320 + 256 + k64[None, :], cache_modifier=".cs"
+            ).to(tl.float32)
+            dot = tl.sum(w0 * x0[None, :], axis=1) + tl.sum(w1 * x1[None, :], axis=1)
+            logit = dot.to(tl.bfloat16).to(tl.float32)
+            gate = tl.sigmoid(logit).to(tl.bfloat16)
+            norm_val = tl.load(NORM + row_w)
+            prod = (gate.to(tl.float32) * norm_val.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            total += prod
+    else:
+        for stream in tl.static_range(4):
+            row_w = (stream * H + h_idx).to(tl.int64)
+            w0 = tl.load(
+                WEIGHT + row_w[:, None] * R + k256[None, :], cache_modifier=".cs"
+            ).to(tl.float32)
+            dot = tl.sum(w0 * x0[None, :], axis=1)
+            logit = dot.to(tl.bfloat16).to(tl.float32)
+            gate = tl.sigmoid(logit).to(tl.bfloat16)
+            norm_val = tl.load(NORM + row_w)
+            prod = (gate.to(tl.float32) * norm_val.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+            total += prod
+
+    tl.store(OUT + h_idx, (total * 0.25).to(tl.bfloat16))
 
 
 @triton.autotune(configs=[_BPTR_4ACC_CONFIG], key=[])
@@ -103,10 +159,49 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def _is_16b_aligned(tensor: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if get_proxy_mode() is not None:
+        return True
+    return tensor.data_ptr() % 16 == 0
+
+
+def supports_m1_triton_gate(
+    rows: int,
+    rank: int,
+    hidden: int,
+    streams: int,
+    device: torch.device,
+    *,
+    emit_mxfp8: bool = False,
+    projected_down: torch.Tensor | None = None,
+) -> bool:
+    """Return True when the SM120 single-row fused scaled-SiLU Triton gate GEMV applies."""
+    return bool(
+        not emit_mxfp8
+        and _is_sm120(device)
+        and rows == 1
+        and streams == 4
+        and rank in (256, 320)
+        and hidden % 4 == 0
+        and projected_down is not None
+        and len(projected_down.shape) == 2
+        and tuple(projected_down.shape) == (1, rank)
+        and projected_down.dtype == torch.bfloat16
+        and projected_down.device == device
+        and projected_down.stride(1) == 1
+        and projected_down.data_ptr() % 16 == 0
+    )
+
+
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False, emit_mxfp8: bool = False,
-                 a_values: torch.Tensor | None = None, a_scales: torch.Tensor | None = None):
+                 a_values: torch.Tensor | None = None, a_scales: torch.Tensor | None = None,
+                 projected_down: torch.Tensor | None = None):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
@@ -121,10 +216,52 @@ class PreparedHyperconnectionGate:
         self.rows, self.rank, self.hidden, self.streams = rows, rank, hidden, streams
         self.plan = None
         self.implementation = None
+        self.fuses_scaled_silu = False
         self._grid = None
         self._options = None
         self.a_values = None
         self.a_scales = None
+
+        m1_triton_eligible = (
+            supports_m1_triton_gate(
+                rows,
+                rank,
+                hidden,
+                streams,
+                source.device,
+                emit_mxfp8=self.emit_mxfp8,
+                projected_down=projected_down,
+            )
+            and tuple(weight.shape) == (streams * hidden, rank)
+            and weight.device == source.device
+            and normalized.device == source.device
+            and output.device == source.device
+            and source.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and normalized.dtype == torch.bfloat16
+            and output.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and normalized.is_contiguous()
+            and output.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+            and normalized.data_ptr() % 16 == 0
+            and output.data_ptr() % 16 == 0
+        )
+        if m1_triton_eligible:
+            self.implementation = "triton_m1_gemv"
+            self.fuses_scaled_silu = True
+            bh = 4
+            self._grid = (hidden // bh, 1, 1)
+            self._options = {"H": hidden, "R": rank, "BH": bh}
+            warmup_triton(
+                _hc_gate_m1_gemv.fn,
+                (projected_down, weight, normalized, output),
+                self._grid,
+                num_warps=_M1_GEMV_CONFIG.num_warps,
+                num_stages=_M1_GEMV_CONFIG.num_stages,
+                **self._options,
+            )
+            return
 
         triton_eligible = (
             allow_triton_gate
@@ -240,6 +377,37 @@ class PreparedHyperconnectionGate:
 
     def __call__(self, source, normalized):
         output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
+        if self.implementation == "triton_m1_gemv":
+            if (
+                source.ndim != 2
+                or tuple(source.shape) != (1, self.rank)
+                or source.dtype != torch.bfloat16
+                or source.device != self.weight.device
+                or source.stride(1) != 1
+                or (not torch.compiler.is_compiling() and not _is_16b_aligned(source))
+            ):
+                raise ValueError(
+                    f"hyperconnection gate requires 16-byte aligned unit-stride BF16 [1, {self.rank}] source "
+                    f"on {self.weight.device}, got {tuple(source.shape)} {source.dtype} on {source.device}"
+                )
+            expected_norm = (1, self.streams * self.hidden)
+            if (
+                normalized.ndim != 2
+                or tuple(normalized.shape) != expected_norm
+                or normalized.dtype != torch.bfloat16
+                or normalized.device != self.weight.device
+                or not normalized.is_contiguous()
+                or (not torch.compiler.is_compiling() and not _is_16b_aligned(normalized))
+            ):
+                raise ValueError(
+                    f"hyperconnection gate requires 16-byte aligned contiguous BF16 {list(expected_norm)} "
+                    f"normalized input on {self.weight.device}, got {tuple(normalized.shape)} "
+                    f"{normalized.dtype} on {normalized.device}"
+                )
+            torch.library.wrap_triton(_hc_gate_m1_gemv)[self._grid](
+                source, self.weight, normalized, output, **self._options,
+            )
+            return output
         if self.implementation == "triton_bptr_4acc":
             if (
                 source.ndim != 2

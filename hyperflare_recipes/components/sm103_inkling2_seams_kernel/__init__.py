@@ -75,9 +75,13 @@ def prepare(kernel_cache: Path | None = None, device=None):
 
 def loaded_if_ready(device=None):
     """Return the SM103 seam extension if already loaded or safely buildable on an SM103 device, else None."""
+    import torch
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return None
     if _LOADED_MODULE is not None:
         return _LOADED_MODULE
-    import torch
 
     if device is None:
         if not torch.cuda.is_available():

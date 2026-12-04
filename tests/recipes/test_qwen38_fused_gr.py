@@ -884,6 +884,366 @@ def test_mxfp8_gate_prequant_projection_bit_exact_cuda(hidden: int, lowrank: int
         assert auto_proj.encoded is None
 
 
+@pytest.mark.parametrize("hidden,lowrank,row_stride", [(2560, 320, 336), (2048, 256, 272)])
+def test_prepared_hyperconnection_down_fuses_scaled_silu_and_pdl_gating(
+    monkeypatch, hidden: int, lowrank: int, row_stride: int
+):
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16, stride0=None, data_ptr=0):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+            self._row_stride = shape[-1] if stride0 is None else stride0
+            self._data_ptr = data_ptr
+
+        def stride(self, dim=None):
+            if dim is None:
+                return (self._row_stride, 1) if len(self.shape) == 2 else (1,)
+            return 1 if dim == 1 else self._row_stride
+
+        def data_ptr(self) -> int:
+            return self._data_ptr
+
+        def __getitem__(self, _item):
+            return self
+
+    seen_down = []
+    seen_gate = []
+    seen_ops = []
+
+    class _FakeUnquantizedProjection:
+        def __init__(self, _inp, _w, _out, **kw):
+            seen_down.append(kw)
+
+    class _FakeGate:
+        def __init__(self, source, *_args, **kw):
+            self.fuses_scaled_silu = bool(
+                kw.get("projected_down") is not None
+                and source.shape[0] == 1
+                and not kw.get("emit_mxfp8", False)
+                and torch.cuda.get_device_capability(source.device) == (12, 0)
+            )
+            seen_gate.append((source, kw))
+
+    residual_width = 4 * hidden
+    monkeypatch.setattr(hc_mod, "UnquantizedProjection", _FakeUnquantizedProjection)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnectionGate", _FakeGate)
+    monkeypatch.setattr(hc_mod, "normalization_gain", lambda _m: _FakeCudaTensor((residual_width,), torch.float32))
+    monkeypatch.setattr(hc_mod, "packed_down_projection", lambda _m: _FakeCudaTensor((row_stride, residual_width)))
+    monkeypatch.setattr(hc_mod, "declare", lambda _s, reqs: None)
+    monkeypatch.setattr(hc_mod, "register_finalizer", lambda _s, _fn: None)
+    monkeypatch.setattr(
+        hc_mod.hc,
+        "plan",
+        lambda _caps, invocation: (
+            seen_ops.append(invocation["operation"])
+            or SimpleNamespace(request=lambda **_kw: SimpleNamespace())
+        ),
+    )
+
+    def _run_case(tokens, *, capability=(12, 0), down_consumer_pdl=True, emit_mxfp8=False):
+        seen_down.clear()
+        seen_gate.clear()
+        seen_ops.clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: capability)
+        proj_down = _FakeCudaTensor((tokens, lowrank), stride0=row_stride)
+        bottleneck = _FakeCudaTensor((tokens, lowrank))
+        scratch = SimpleNamespace(
+            normalized=_FakeCudaTensor((tokens, residual_width)),
+            bottleneck=bottleneck,
+            projected_down=proj_down,
+            down_and_injection=_FakeCudaTensor((tokens, row_stride)),
+            injection_logits=_FakeCudaTensor((tokens, 4)),
+            block_input=_FakeCudaTensor((tokens, hidden)),
+            gate_workspace=_FakeCudaTensor((tokens, residual_width)),
+            gate_logits=None,
+            priming_arguments=lambda *_a: {
+                "grouped_rmsnorm": (),
+                "scaled_silu": (),
+                "combine": (),
+            },
+        )
+        module = SimpleNamespace(
+            hc_count=4,
+            hidden_size=hidden,
+            hc_norm=SimpleNamespace(eps=1e-6),
+            input_mix_weight_down=SimpleNamespace(weight=_FakeCudaTensor((lowrank, residual_width))),
+            input_mix_weight_up=SimpleNamespace(weight=_FakeCudaTensor((residual_width, lowrank))),
+            block_inject_weight=_FakeCudaTensor((4, residual_width)),
+        )
+        inst = hc_mod.PreparedHyperconnection(
+            module,
+            scratch,
+            priming_state=_FakeCudaTensor((tokens, residual_width)),
+            session=SimpleNamespace(),
+            name="layer0.mlp_hc",
+            emit_mxfp8=emit_mxfp8,
+            down_consumer_pdl=down_consumer_pdl,
+        )
+        return inst, seen_down[-1], seen_gate[-1], list(seen_ops), proj_down, bottleneck
+
+    # SM120 M=1 non-MXFP8: M=1 Triton gate fuses ScaledSilu; down keeps epilogue off & consumer_pdl=True.
+    inst, down_kw, (g_src, g_kw), ops, pd, bn = _run_case(1, emit_mxfp8=False)
+    assert inst.down_fuses_scaled_silu is False
+    assert inst.gate.fuses_scaled_silu is True
+    assert down_kw["consumer_pdl"] is True
+    assert down_kw["epilogue_scaled_silu_cols"] == 0
+    assert g_src is bn and g_kw["projected_down"] is pd and "scaled_silu" not in ops
+
+    # SM120 M=1 emit_mxfp8=True: b12x MXFP8 gate runs; down fuses ScaledSilu & suppresses projected_down.
+    inst, down_kw, (g_src, g_kw), ops, pd, _bn = _run_case(1, emit_mxfp8=True)
+    assert inst.down_fuses_scaled_silu is True
+    assert inst.gate.fuses_scaled_silu is False
+    assert down_kw["consumer_pdl"] is True
+    assert down_kw["epilogue_scaled_silu_cols"] == lowrank
+    assert g_src is pd and g_kw["projected_down"] is None and "scaled_silu" not in ops
+
+    # SM120 M in (2, 8, 32): both down_fuses_scaled_silu=True and consumer_pdl=True.
+    for tokens in (2, 8, 32):
+        inst, down_kw, (g_src, g_kw), ops, pd, _bn = _run_case(tokens)
+        assert inst.down_fuses_scaled_silu is True
+        assert inst.gate.fuses_scaled_silu is False
+        assert down_kw["consumer_pdl"] is True
+        assert down_kw["epilogue_scaled_silu_cols"] == lowrank
+        assert down_kw["epilogue_scaled_silu_scale"] == 0.25
+        assert g_src is pd and g_kw["projected_down"] is None and "scaled_silu" not in ops
+
+    # down_consumer_pdl=False leaves epilogue ScaledSilu active but keeps consumer_pdl=False.
+    inst, down_kw, (g_src, _), ops, pd, _bn = _run_case(8, down_consumer_pdl=False)
+    assert inst.down_fuses_scaled_silu is True
+    assert down_kw["consumer_pdl"] is False
+    assert g_src is pd and "scaled_silu" not in ops
+
+    # SM120 M=64 and non-SM120 (SM103 / SM121): both disabled.
+    inst, down_kw, (g_src, _), ops, _pd, bn = _run_case(64)
+    assert inst.down_fuses_scaled_silu is False and down_kw["consumer_pdl"] is False
+    assert g_src is bn and "scaled_silu" in ops
+
+    for cap in ((10, 3), (12, 1)):
+        inst, down_kw, (g_src, _), ops, _pd, bn = _run_case(8, capability=cap)
+        assert inst.down_fuses_scaled_silu is False and down_kw["consumer_pdl"] is False
+        assert g_src is bn and "scaled_silu" in ops
+
+
+def test_unquantized_projection_sm103_dense_bypassed_for_epilogue_scaled_silu(monkeypatch):
+    from hyperflare_recipes.components import linear as linear_mod
+
+    seen_gemv = []
+    seen_dense = []
+    monkeypatch.setattr(linear_mod.sm103_projection, "is_sm103", lambda _d: True)
+    monkeypatch.setattr(linear_mod.sm103_projection, "dense_serves", lambda _r, _n: True)
+    monkeypatch.setattr(
+        linear_mod.sm103_projection,
+        "dense_plan",
+        lambda q, _d: seen_dense.append(q) or SimpleNamespace(request=lambda **_kw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        linear_mod.bf16_gemv,
+        "query_from_call",
+        lambda src, w, **kw: seen_gemv.append(kw) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        linear_mod.bf16_gemv,
+        "plan",
+        lambda _q: SimpleNamespace(request=lambda **_kw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(linear_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(linear_mod, "record_numeric_tensor", lambda _t: None)
+
+    src = torch.zeros((8, 10240), dtype=torch.bfloat16)
+    w = torch.zeros((336, 10240), dtype=torch.bfloat16)
+    out = torch.zeros((8, 336), dtype=torch.bfloat16)
+
+    plain = linear_mod.UnquantizedProjection(src, w, out, session=SimpleNamespace(), name="plain")
+    assert plain.dense is True and len(seen_dense) == 1 and len(seen_gemv) == 0
+
+    fused = linear_mod.UnquantizedProjection(
+        src, w, out, session=SimpleNamespace(), name="fused",
+        consumer_pdl=True, epilogue_scaled_silu_cols=320, epilogue_scaled_silu_scale=0.25,
+    )
+    assert fused.dense is False and len(seen_dense) == 1 and len(seen_gemv) == 1
+    assert seen_gemv[0]["consumer_pdl"] is True
+    assert seen_gemv[0]["epilogue_scaled_silu_cols"] == 320
+    assert seen_gemv[0]["epilogue_scaled_silu_scale"] == 0.25
+
+
+def test_prepared_hyperconnection_gate_m1_triton_gating_and_runtime_bypass(monkeypatch):
+    from hyperflare_recipes.components import hyperconnection_gate as gate_mod
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
+
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+
+    class _FakeProjDown:
+        def __init__(self, shape=(1, 320), dtype=torch.bfloat16, dev=device, stride1=1, data_ptr=0):
+            self.shape = shape
+            self.dtype = dtype
+            self.device = dev
+            self._s1 = stride1
+            self._data_ptr = data_ptr
+
+        def stride(self, dim):
+            return self._s1 if dim == 1 else 336
+
+        def data_ptr(self) -> int:
+            return self._data_ptr
+
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, projected_down=_FakeProjDown((1, 320))) is True
+    assert gate_mod.supports_m1_triton_gate(1, 256, 2048, 4, device, projected_down=_FakeProjDown((1, 256))) is True
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, emit_mxfp8=True, projected_down=_FakeProjDown()) is False
+    assert gate_mod.supports_m1_triton_gate(2, 320, 2560, 4, device, projected_down=_FakeProjDown((2, 320))) is False
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, projected_down=None) is False
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, projected_down=_FakeProjDown(stride1=2)) is False
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, projected_down=_FakeProjDown(data_ptr=2)) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (10, 3))
+    assert gate_mod.supports_m1_triton_gate(1, 320, 2560, 4, device, projected_down=_FakeProjDown()) is False
+
+    # Validate runtime checks on triton_m1_gemv (including 16B alignment & device match)
+    gate = object.__new__(PreparedHyperconnectionGate)
+    gate.implementation = "triton_m1_gemv"
+    gate.rows, gate.rank, gate.hidden, gate.streams = 1, 320, 2560, 4
+    gate.output_shape = (1, 2560)
+    gate.weight = torch.empty((10240, 320), dtype=torch.bfloat16, device="cpu")
+    good_src = torch.empty((1, 336), dtype=torch.bfloat16, device="cpu")[:, :320]
+    good_norm = torch.empty((1, 10240), dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((2, 320), dtype=torch.bfloat16, device="cpu"), good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((1, 320), dtype=torch.float32, device="cpu"), good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((320, 2), dtype=torch.bfloat16, device="cpu").t()[:1], good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((1, 336), dtype=torch.bfloat16, device="cpu")[:, 1:321], good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((1, 320), dtype=torch.bfloat16, device="meta"), good_norm)
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((1, 5120), dtype=torch.bfloat16, device="cpu"))
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((10240, 2), dtype=torch.bfloat16, device="cpu").t()[:1])
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((1, 10248), dtype=torch.bfloat16, device="cpu")[:, 1:10241])
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((1, 10240), dtype=torch.bfloat16, device="meta"))
+
+    # Verify mix_runtime & mix_runtime_mxfp8 skip scaled_silu and honor emit_mxfp8=False vs True
+    for emit_mxfp8 in (False, True):
+        hc = object.__new__(PreparedHyperconnection)
+        hc.tokens, hc.hidden_size, hc.residual_width, hc.lowrank = 8, 2560, 10240, 320
+        hc.has_injection = True
+        hc.down_fuses_scaled_silu = True
+        hc.emit_mxfp8 = emit_mxfp8
+        hc.plans = {}  # scaled_silu intentionally absent
+        projected = torch.zeros((8, 336), dtype=torch.bfloat16)
+        hc.down = lambda _norm: projected
+        calls = []
+
+        class _GateStub:
+            fuses_scaled_silu = False
+
+            def __call__(self, src, _norm):
+                calls.append(("plain", tuple(src.shape), src.stride()))
+                return torch.zeros((8, 2560), dtype=torch.bfloat16)
+
+            def call_mxfp8(self, src, _norm):
+                calls.append(("mxfp8", tuple(src.shape), src.stride()))
+                return (
+                    torch.zeros((8, 2560), dtype=torch.bfloat16),
+                    torch.zeros((8, 2560), dtype=torch.float8_e4m3fn),
+                    torch.full((8, 80), 127, dtype=torch.uint8),
+                )
+
+        hc.gate = _GateStub()
+        norm = torch.zeros((8, 10240), dtype=torch.bfloat16)
+        mixed, inj, av, asc = hc.mix_runtime_mxfp8(norm, norm)
+        assert mixed.shape == (8, 2560) and inj.shape == (8, 4)
+        if emit_mxfp8:
+            assert av is not None and asc is not None
+            assert calls == [("mxfp8", (8, 320), (336, 1))]
+        else:
+            assert av is None and asc is None
+            assert calls == [("plain", (8, 320), (336, 1))]
+
+
+def test_decoder_capture_context_disables_pdl_and_sm103_seams_proxy_guard(monkeypatch):
+    from hyperflare_recipes.components import dflash2 as dflash2_mod
+    from hyperflare_recipes.components import sm103_inkling2_seams_kernel as seams_mod
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder
+
+    # 1. PreparedDecoder.capture_context disables mlp_fused.release_dependents on target_layers only.
+    dec = object.__new__(PreparedDecoder)
+    dec._functional_requested = False
+    dec.last_layer_cache_only = False
+    dec.last_layer_single_row_tail = False
+    dec.geometry = QWEN38_GEOMETRY
+    dec.layers = [object() for _ in range(4)]
+    dec.fused_reductions = [
+        (SimpleNamespace(release_dependents=True), SimpleNamespace(release_dependents=True))
+        for _ in range(4)
+    ]
+
+    class _FakeCapture:
+        def __init__(self, _meta, width, _window, *, compact_prefill=False):
+            self.shape = (1, width)
+            self.device = torch.device("cpu")
+
+    monkeypatch.setattr(dflash2_mod, "PreparedContextCapture", _FakeCapture)
+    draft_cfg = SimpleNamespace(target_layers=(1, 3), attention=SimpleNamespace(window=8))
+    dec.capture_context(SimpleNamespace(), draft_cfg)
+    assert [pair[1].release_dependents for pair in dec.fused_reductions] == [True, False, True, False]
+    assert all(pair[0].release_dependents is True for pair in dec.fused_reductions)
+
+    # 1b. Mutating release_dependents on an already-finalized PreparedFusedGrAllReduceCombineNorm
+    # (e.g. standalone PreparationSession) invalidates stale _runners and re-finalizes, while
+    # deferred pre-finalization mutation does not trigger premature finalization.
+    from hyperflare_recipes.components.hyperconnection_overlap import PreparedFusedGrAllReduceCombineNorm
+
+    recompiled = []
+    op_deferred = object.__new__(PreparedFusedGrAllReduceCombineNorm)
+    op_deferred._release_dependents = True
+    op_deferred._runners = {}
+    op_deferred._finalize = lambda: recompiled.append(("deferred", op_deferred.release_dependents))
+    op_deferred.release_dependents = False
+    assert op_deferred.release_dependents is False
+    assert recompiled == []
+
+    op_finalized = object.__new__(PreparedFusedGrAllReduceCombineNorm)
+    op_finalized._release_dependents = True
+    stale_runner = object()
+    op_finalized._runners = {(False, 0): stale_runner}
+
+    def _refinalize():
+        assert op_finalized._runners == {}
+        recompiled.append(("finalized", op_finalized.release_dependents))
+        op_finalized._runners[(False, 0)] = ("rebuilt", op_finalized.release_dependents)
+
+    op_finalized._finalize = _refinalize
+    op_finalized.release_dependents = True  # unchanged -> no-op
+    assert op_finalized._runners[(False, 0)] is stale_runner and recompiled == []
+    op_finalized.release_dependents = False
+    assert op_finalized.release_dependents is False
+    assert recompiled == [("finalized", False)]
+    assert op_finalized._runners[(False, 0)] == ("rebuilt", False)
+
+    # 2. loaded_if_ready returns None under compiler/proxy mode even when _LOADED_MODULE is populated.
+    import torch.fx.experimental.proxy_tensor as proxy_tensor_mod
+
+    sentinel = object()
+    monkeypatch.setattr(seams_mod, "_LOADED_MODULE", sentinel)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(proxy_tensor_mod, "get_proxy_mode", lambda: None)
+    assert seams_mod.loaded_if_ready() is sentinel
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert seams_mod.loaded_if_ready() is None
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(proxy_tensor_mod, "get_proxy_mode", lambda: object())
+    assert seams_mod.loaded_if_ready() is None
+
+
 def test_prepared_hyperconnection_combine_mix_runtime_mxfp8(monkeypatch):
     """Verify combine_mix_runtime_mxfp8 and combine_mix_mlp_runtime_mxfp8 dispatch emit_mxfp8 cleanly."""
     from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
@@ -1149,3 +1509,386 @@ def test_prepared_gdn_input_encoded_keys_filters_non_contiguous_and_padded(monke
     assert seen_encoded["padded.in_proj_ba"] is None
 
 
+def test_prepared_decoder_init_fused_gr_pdl_layer_outputs_and_single_row_tail(monkeypatch):
+    """Exercise PreparedDecoder.__init__ PDL, layer_outputs, and single-row-tail fused-GR wiring."""
+    from dataclasses import dataclass, replace
+
+    import hyperflare_recipes.components.collectives as collectives_mod
+    import hyperflare_recipes.components.embedding as embedding_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+    import hyperflare_recipes.components.hyperconnection_overlap as hc_overlap_mod
+    import hyperflare_recipes.components.linear as linear_mod
+    import hyperflare_recipes.recipes.qwen38.attention as attention_mod
+    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
+    import hyperflare_recipes.recipes.qwen38.decoder_state as decoder_state_mod
+    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
+    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
+    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
+    import ignition.components.sampling as sampling_mod
+
+    geom = replace(QWEN38_GEOMETRY, num_hidden_layers=4)
+    hc_records: dict[str, dict] = {}
+    fused_records: list[dict] = []
+    fits_calls: list[tuple] = []
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
+            self.output = torch.zeros((1, 1))
+            self.plan = SimpleNamespace(name=kwargs.get("name", "op"))
+            self.plans = {}
+            self.experts = SimpleNamespace(reduces_into_shared=False)
+            self.accepts_input_encoded = False
+
+    class _StubHC(_StubOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.norm_gain = torch.ones(geom.residual_width, dtype=torch.float32)
+            self.eps = 1e-6
+            hc_records[kwargs["name"]] = dict(kwargs)
+
+        def prepare_combine_norm(self, *args, **kwargs):
+            pass
+
+    class _StubFused:
+        @staticmethod
+        def fits(runtime, tokens, hidden, norm_dtype, *, streams=4, device=None):
+            fits_calls.append((runtime, tokens, hidden, norm_dtype, streams))
+            return True
+
+        def __init__(self, residual, **kwargs):
+            self.tokens = int(residual.shape[0])
+            self.emit_norm = kwargs["emit_norm"]
+            self.has_addend = kwargs["has_addend"]
+            self.release_dependents = kwargs["release_dependents"]
+            self.runtime = kwargs["runtime"]
+            fused_records.append(
+                {
+                    "tokens": self.tokens,
+                    "emit_norm": self.emit_norm,
+                    "has_addend": self.has_addend,
+                    "release_dependents": self.release_dependents,
+                    "runtime": self.runtime,
+                }
+            )
+
+    class _StubSampling:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare(self):
+            pass
+
+    monkeypatch.setattr(embedding_mod, "PreparedEmbedding", _StubOp)
+    monkeypatch.setattr(gdn_mod, "PreparedGDN", _StubOp)
+    monkeypatch.setattr(attention_mod, "PreparedAttention", _StubOp)
+    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _StubOp)
+    monkeypatch.setattr(ple_mod, "PreparedPLE", _StubOp)
+    monkeypatch.setattr(linear_mod, "UnquantizedProjection", _StubOp)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", _StubHC)
+    monkeypatch.setattr(hc_overlap_mod, "PreparedFusedGrAllReduceCombineNorm", _StubFused)
+    monkeypatch.setattr(sampling_mod, "PreparedSampling", _StubSampling)
+    monkeypatch.setattr(collectives_mod, "prepare_sampling_broadcast", lambda *a, **kw: None)
+
+    def _make_layer():
+        hc_w = SimpleNamespace(
+            input_mix_weight_down=SimpleNamespace(weight=torch.zeros((geom.hc_lowrank, geom.residual_width)))
+        )
+        return SimpleNamespace(
+            attn_hyper_connection=hc_w,
+            mlp_hyper_connection=hc_w,
+            linear_attn=object(),
+            self_attn=object(),
+            ple=SimpleNamespace(
+                key_proj=SimpleNamespace(weight=None),
+                value_proj=SimpleNamespace(weight=None),
+            ),
+        )
+
+    language = SimpleNamespace(
+        embed_tokens=SimpleNamespace(weight=None),
+        layers=[_make_layer() for _ in range(4)],
+        hyper_connection_mixer=object(),
+    )
+    weights = SimpleNamespace(
+        geometry=geom,
+        tree=SimpleNamespace(model=SimpleNamespace(language_model=language), lm_head=SimpleNamespace(weight=None)),
+        layers=[SimpleNamespace(attention={}, moe=None) for _ in range(4)],
+    )
+
+    @dataclass(frozen=True)
+    class _DummyHCScratch:
+        block_input: torch.Tensor
+
+    def _make_scratch(tokens: int):
+        sc = SimpleNamespace(
+            embedding=torch.zeros((tokens, geom.hidden_size), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, geom.residual_width), dtype=torch.bfloat16),
+            hidden=torch.zeros((tokens, geom.hidden_size), dtype=torch.bfloat16),
+            sample_hidden=torch.zeros((1, geom.hidden_size), dtype=torch.bfloat16),
+            logits=torch.zeros((1, 16), dtype=torch.bfloat16),
+            local_logits=torch.zeros((1, 8), dtype=torch.bfloat16),
+            hyperconnection=_DummyHCScratch(block_input=torch.zeros((tokens, geom.hidden_size), dtype=torch.bfloat16)),
+            gdn=object(),
+            qsa=SimpleNamespace(output=torch.zeros((tokens, geom.hidden_size), dtype=torch.bfloat16)),
+            ple=object(),
+            moe=object(),
+        )
+        sc.rows = lambda t, _r: _make_scratch(t)
+        return sc
+
+    def _make_state(*, mode: str, tokens: int, as_prepared_state: bool = False):
+        st = object.__new__(decoder_state_mod.PreparedDecoderState) if as_prepared_state else SimpleNamespace()
+        st.tokens = tokens
+        st.rows = 1
+        st.mode = mode
+        st.maintain_draft_state = False
+        st.ple = SimpleNamespace(token_ids=None)
+        st.gdn = SimpleNamespace(num_tokens=None)
+        st.qsa = None
+        st.pool = SimpleNamespace(
+            layout=SimpleNamespace(speculative_tokens=0),
+            gdn={i: None for i in range(4) if i % 4 != 3},
+            ple_convolution=None,
+        )
+        st.requests = None
+        st.inputs = SimpleNamespace(
+            row_slot_ids=torch.zeros(1, dtype=torch.int32),
+            row_generations=torch.zeros(1, dtype=torch.int64),
+            live_rows=torch.ones(1, dtype=torch.int32),
+            sample_enabled=torch.ones(1, dtype=torch.bool),
+        )
+        st.prepare_hidden = lambda *a, **kw: None
+        st.prepare_residual = lambda *a, **kw: None
+        return st
+
+    qsa_states = {3: None}
+    main_rt = object()
+    tail_rt = object()
+
+    # Case 1: decode with layer_outputs=None -> attn_hc PDL on index >= 2, mlp_hc PDL on all, final_mixer PDL=True.
+    hc_records.clear()
+    fused_records.clear()
+    fits_calls.clear()
+    dec_decode = decoder_mod.PreparedDecoder(
+        weights, _make_scratch(8), _make_state(mode="decode", tokens=8), qsa_states,
+        None, None, None, None, None, None,
+        session=None, name="dec", verification=True, runtime=main_rt,
+    )
+    assert dec_decode.use_fused_gr_allreduce is True
+    assert [hc_records[f"dec.layer{i}.attn_hc"]["down_consumer_pdl"] for i in range(4)] == [False, False, True, True]
+    assert [hc_records[f"dec.layer{i}.mlp_hc"]["down_consumer_pdl"] for i in range(4)] == [True, True, True, True]
+    assert hc_records["dec.final_mixer"]["down_consumer_pdl"] is True
+    assert [dec_decode.fused_reductions[i][1].release_dependents for i in range(4)] == [False, True, True, True]
+
+    # Case 2: decode with layer_outputs != None -> attn_hc, final_mixer, and mlp_fused disable PDL consistently.
+    hc_records.clear()
+    fused_records.clear()
+    layer_out = torch.zeros((4, 8, geom.residual_width), dtype=torch.bfloat16)
+    dec_traced = decoder_mod.PreparedDecoder(
+        weights, _make_scratch(8), _make_state(mode="decode", tokens=8), qsa_states,
+        None, None, None, None, None, None,
+        session=None, name="traced", verification=True, runtime=main_rt, layer_outputs=layer_out,
+    )
+    assert [hc_records[f"traced.layer{i}.attn_hc"]["down_consumer_pdl"] for i in range(4)] == [False, False, False, False]
+    assert [hc_records[f"traced.layer{i}.mlp_hc"]["down_consumer_pdl"] for i in range(4)] == [True, True, True, True]
+    assert hc_records["traced.final_mixer"]["down_consumer_pdl"] is False
+    assert [dec_traced.fused_reductions[i][1].release_dependents for i in range(4)] == [False, False, False, False]
+
+    # Case 3: last_layer_single_row_tail=True with fused GR -> tail_runtime checked at tokens=1, final_mixer PDL=False.
+    hc_records.clear()
+    fused_records.clear()
+    fits_calls.clear()
+    dec_tail = decoder_mod.PreparedDecoder(
+        weights, _make_scratch(8), _make_state(mode="prefill", tokens=8, as_prepared_state=True), qsa_states,
+        None, None, None, None, None, None,
+        session=None, name="tail", verification=False, runtime=main_rt, barrier_runtime=tail_rt,
+    )
+    assert dec_tail.last_layer_single_row_tail is True
+    assert dec_tail.use_fused_gr_allreduce is True
+    assert (main_rt, 8, geom.hidden_size, torch.float32, 4) in fits_calls
+    assert (tail_rt, 1, geom.hidden_size, torch.float32, 4) in fits_calls
+    assert hc_records["tail.final_mixer"]["down_consumer_pdl"] is False
+    # Final layer fused reductions run at tokens=1 on tail_rt with emit_norm=False and release_dependents=False on mlp_fused.
+    last_attn_fused, last_mlp_fused = dec_tail.fused_reductions[3]
+    assert last_attn_fused.tokens == 1 and last_attn_fused.runtime is tail_rt
+    assert last_mlp_fused.tokens == 1 and last_mlp_fused.runtime is tail_rt
+    assert last_mlp_fused.emit_norm is False and last_mlp_fused.release_dependents is False
+
+
+@pytest.mark.parametrize(
+    "hidden,lowrank,rows,has_injection,emit_mxfp8",
+    [
+        (2560, 320, 1, True, False),
+        (2560, 320, 1, False, False),
+        (2560, 320, 1, True, True),
+        (2560, 320, 2, True, False),
+        (2560, 320, 8, True, False),
+        (2560, 320, 8, False, False),
+        (2560, 320, 8, True, True),
+        (2560, 320, 32, True, False),
+        (2048, 256, 1, True, False),
+        (2048, 256, 8, True, False),
+        (2048, 256, 8, True, True),
+    ],
+)
+def test_sm120_hc_down_epilogue_and_m1_triton_gate_cuda_parity_and_graph(
+    hidden: int, lowrank: int, rows: int, has_injection: bool, emit_mxfp8: bool
+):
+    _requires_sm120_cuda()
+    from b12x.norm.hyperconnection import reference as hc_ref
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import (
+        HyperconnectionScratch,
+        PreparedHyperconnection,
+    )
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    residual_width = 4 * hidden
+    gen = torch.Generator(device="cpu").manual_seed(4200 + hidden + rows * 17 + int(has_injection) * 3 + int(emit_mxfp8))
+
+    module = torch.nn.Module()
+    module.hc_count = 4
+    module.hidden_size = hidden
+    module.hc_norm = torch.nn.Module()
+    module.hc_norm.weight = torch.nn.Parameter(
+        (torch.randn(residual_width, generator=gen) * 0.05).to(device), requires_grad=False
+    )
+    module.hc_norm.eps = 1e-6
+    module.input_mix_weight_down = torch.nn.Module()
+    module.input_mix_weight_down.weight = torch.nn.Parameter(
+        (torch.randn(lowrank, residual_width, generator=gen) * 0.01).bfloat16().to(device), requires_grad=False
+    )
+    module.input_mix_weight_up = torch.nn.Module()
+    module.input_mix_weight_up.weight = torch.nn.Parameter(
+        (torch.randn(residual_width, lowrank, generator=gen) * 0.05).bfloat16().to(device), requires_grad=False
+    )
+    if has_injection:
+        module.block_inject_weight = torch.nn.Module()
+        module.block_inject_weight.weight = torch.nn.Parameter(
+            (torch.randn(4, residual_width, generator=gen) * 0.01).bfloat16().to(device), requires_grad=False
+        )
+    else:
+        module.block_inject_weight = None
+
+    def _ref_mix(res_t):
+        norm_t = hc_ref.grouped_rmsnorm(res_t, module.hc_norm.weight, streams=4, eps=1e-6)
+        down_t = torch.nn.functional.linear(norm_t, module.input_mix_weight_down.weight)
+        bn_t = hc_ref.scaled_silu(down_t, streams=4)
+        logits_t = torch.nn.functional.linear(bn_t, module.input_mix_weight_up.weight)
+        mixed_t = hc_ref.gate_mean(norm_t, logits_t, streams=4)
+        inj_t = (
+            torch.nn.functional.linear(norm_t, module.block_inject_weight.weight)
+            if has_injection
+            else None
+        )
+        return mixed_t, inj_t
+
+    with torch.inference_mode(), RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-epilogue-m1-{hidden}-{rows}-{int(has_injection)}-{int(emit_mxfp8)}",
+        workload_schema="test-hc-epilogue-m1",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    ) as session:
+        scratch = HyperconnectionScratch.allocate(
+            rows, device, lowrank=lowrank, hidden_size=hidden, full_lowrank=lowrank,
+        )
+        priming = torch.zeros_like(scratch.normalized)
+        hc = PreparedHyperconnection(
+            module,
+            scratch,
+            priming_state=priming,
+            session=session,
+            name="hc",
+            emit_mxfp8=emit_mxfp8,
+            down_consumer_pdl=True,
+        )
+        assert hc.down.plan.query.consumer_pdl is True
+        assert "scaled_silu" not in hc.plans
+        if rows == 1 and not emit_mxfp8:
+            assert hc.gate.implementation == "triton_m1_gemv"
+            assert hc.gate.fuses_scaled_silu is True
+            assert hc.down_fuses_scaled_silu is False
+            assert hc.down.plan.query.epilogue_scaled_silu_cols == 0
+        else:
+            assert hc.down_fuses_scaled_silu is True
+            assert hc.gate.fuses_scaled_silu is False
+            assert hc.down.plan.query.epilogue_scaled_silu_cols == lowrank
+            assert hc.gate.plan is not None
+        hc.functional(session=session)
+        session.tune(show_progress=False)
+
+        res_buf = (torch.randn((rows, residual_width), generator=gen) * 0.25).bfloat16().to(device).contiguous()
+        out_mixed = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+        out_inj = (
+            torch.full((rows, 4), float("nan"), dtype=torch.bfloat16, device=device)
+            if has_injection
+            else None
+        )
+        out_av = (
+            torch.zeros((rows, hidden), dtype=torch.float8_e4m3fn, device=device)
+            if emit_mxfp8
+            else None
+        )
+        out_as = (
+            torch.zeros((rows, hidden // 32), dtype=torch.uint8, device=device)
+            if emit_mxfp8
+            else None
+        )
+
+        def forward():
+            mixed, inj, av, asc = hc.mix_runtime_mxfp8(res_buf)
+            out_mixed.copy_(mixed)
+            if inj is not None:
+                out_inj.copy_(inj)
+            if av is not None:
+                out_av.copy_(av)
+                out_as.copy_(asc)
+
+        compiled = aot_forward(forward)
+        compiled(forward)
+        torch.cuda.synchronize(device)
+        exp_mixed, exp_inj = _ref_mix(res_buf)
+        torch.testing.assert_close(out_mixed, exp_mixed, rtol=2e-2, atol=2e-2)
+        if has_injection:
+            torch.testing.assert_close(out_inj, exp_inj, rtol=2e-2, atol=2e-2)
+        if emit_mxfp8:
+            ref_encoded = mxfp8.quantize_mxfp8_rows_torch(out_mixed)
+            assert torch.equal(out_av, ref_encoded.values)
+            assert torch.equal(out_as, ref_encoded.scale_rows.view(torch.uint8).reshape(rows, hidden // 32))
+
+        if rows in (1, 8):
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                compiled(forward)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with session.capture(), torch.cuda.graph(graph, stream=stream):
+                    compiled(forward)
+                session.freeze()
+                for step in range(2):
+                    next_res = (
+                        torch.randn((rows, residual_width), generator=gen) * (0.2 + 0.1 * step)
+                    ).bfloat16().to(device)
+                    res_buf.copy_(next_res)
+                    out_mixed.fill_(float("nan"))
+                    if out_inj is not None:
+                        out_inj.fill_(float("nan"))
+                    torch.cuda.synchronize(device)
+                    before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+                    stream.synchronize()
+                    assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before
+                    exp_mixed, exp_inj = _ref_mix(res_buf)
+                    torch.testing.assert_close(out_mixed, exp_mixed, rtol=2e-2, atol=2e-2)
+                    if has_injection:
+                        torch.testing.assert_close(out_inj, exp_inj, rtol=2e-2, atol=2e-2)
+            finally:
+                stream.synchronize()
+                graph.reset()

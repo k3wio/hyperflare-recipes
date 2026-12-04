@@ -236,8 +236,19 @@ def test_prepared_hyperconnection_mix_runtime_compiled_parity(rows: int, has_inj
         hc.functional(session=session)
         session.tune(show_progress=False)
 
-        if torch.cuda.get_device_capability(device) == (12, 0) and rows >= 64:
+        cap = torch.cuda.get_device_capability(device)
+        if cap == (12, 0) and rows >= 64:
             assert hc.gate.implementation == "triton_bptr_4acc"
+        elif cap == (12, 0) and rows == 1:
+            assert hc.gate.implementation == "triton_m1_gemv"
+            assert hc.gate.fuses_scaled_silu is True
+            assert hc.down_fuses_scaled_silu is False
+            assert "scaled_silu" not in hc.plans
+        elif cap == (12, 0) and 2 <= rows <= 32:
+            assert hc.down_fuses_scaled_silu is True
+            assert hc.gate.fuses_scaled_silu is False
+            assert "scaled_silu" not in hc.plans
+            assert hc.gate.plan is not None
         else:
             assert hc.gate.plan is not None
 

@@ -288,11 +288,25 @@ class PreparedFusedGrAllReduceCombineNorm:
         self.zero_centered = bool(zero_centered)
         self.emit_norm = bool(emit_norm)
         self.has_addend = bool(has_addend)
-        self.release_dependents = bool(release_dependents)
+        self._release_dependents = bool(release_dependents)
         self._runners: dict[tuple[bool, int], object] = {}
         self.handle = next(_FUSED_GR_AR_HANDLES)
         _FUSED_GR_AR_OWNERS[self.handle] = self
         register_finalizer(session, self._finalize)
+
+    @property
+    def release_dependents(self) -> bool:
+        return self._release_dependents
+
+    @release_dependents.setter
+    def release_dependents(self, value: bool) -> None:
+        updated = bool(value)
+        if updated == self._release_dependents:
+            return
+        self._release_dependents = updated
+        if self._runners:
+            self._runners.clear()
+            self._finalize()
 
     def _channel(self):
         channel = _resolve_oneshot_channel(self.runtime)
