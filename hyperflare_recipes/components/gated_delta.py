@@ -240,6 +240,7 @@ class PreparedGDN:
         partitions=None,
         prepare_projections: bool = True,
         gdn_buffers=None,
+        input_encoded=None,
     ) -> None:
         _validate_geometry(module)
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
@@ -350,17 +351,20 @@ class PreparedGDN:
             self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
                                    else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
-        def projection(key, inputs, output):
-            weight = projections[key]
-            options = dict(session=session, name=f"{name}.{key}")
-            if isinstance(weight, TensorFP8Weight):
-                return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
-            if isinstance(weight, torch.Tensor):
-                return UnquantizedProjection(inputs, weight, output, **options)
-            return QuantizedProjection(inputs, weight, output, activation_mode="auto",
-                                       allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
-                                       workspace=projection_workspace, encoded=self.output_encoding if key == "out_proj" else None, **options)
-
+        self.accepts_input_encoded = False
+        self._input_encoded_keys: frozenset[str] = frozenset()
+        will_parallel = (
+            prepare_projections
+            and self.fused_qkvz
+            and mode == "decode"
+            and self.tokens <= 16
+            and isinstance(projection_workspace, ScratchArena)
+            and projection_workspace.overlap
+            and all(
+                not isinstance(projections[key], (torch.Tensor, TensorFP8Weight))
+                for key in ("in_proj_qkvz", "in_proj_ba")
+            )
+        )
         if prepare_projections:
             if self.fused_qkvzba:
                 width = self.qkvzba_dim
@@ -373,6 +377,42 @@ class PreparedGDN:
                 inputs = (("in_proj_qkvz", scratch.projected_qkvz),) if self.fused_qkvz else (
                     ("in_proj_qkv", scratch.projected_qkv), ("in_proj_z", scratch.z))
                 inputs = (*inputs, ("in_proj_ba", scratch.projected_ba))
+        else:
+            inputs = ()
+        mxfp8_input_keys = frozenset(
+            key
+            for key, output in inputs
+            if isinstance(projections[key], MXFP8LinearWeight)
+            and output.is_contiguous()
+            and projections[key].padded_in_features == source.shape[1]
+        )
+        if (
+            input_encoded is not None
+            and prepare_projections
+            and not will_parallel
+            and not sm103.is_sm103(self.device)
+            and projection_workspace is not None
+            and mxfp8_input_keys
+        ):
+            self.accepts_input_encoded = True
+            self._input_encoded_keys = mxfp8_input_keys
+
+        def projection(key, inputs, output):
+            weight = projections[key]
+            options = dict(session=session, name=f"{name}.{key}")
+            if isinstance(weight, TensorFP8Weight):
+                return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
+            if isinstance(weight, torch.Tensor):
+                return UnquantizedProjection(inputs, weight, output, **options)
+            encoded_arg = (
+                self.output_encoding if key == "out_proj"
+                else (input_encoded if key in self._input_encoded_keys else None)
+            )
+            return QuantizedProjection(inputs, weight, output, activation_mode="auto",
+                                       allow_bf16_atomic_reduction=False if key == "in_proj_qkvzba" else None,
+                                       workspace=projection_workspace, encoded=encoded_arg, **options)
+
+        if prepare_projections:
             self.projections = {key: projection(key, source, output) for key, output in inputs}
             self.projections["out_proj"] = projection("out_proj", scratch.gated, scratch.output)
             self.parallel_projections = None
@@ -826,21 +866,28 @@ class PreparedGDN:
         world_size = getattr(self, "world_size", 1)
         return 10240 // world_size, 6144 // world_size, 16384 // world_size, 96 // world_size
 
-    def project_input_runtime(self, source):
+    def project_input_runtime(self, source, *, input_encoded_bases=None):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
         conv_dim, v_dim, qkvz_dim, ba_dim = self._projection_widths()
+        input_encoded_keys = getattr(self, "_input_encoded_keys", frozenset())
+
+        def _run_input_proj(key):
+            if input_encoded_bases is not None and key in input_encoded_keys:
+                return self.projections[key](source, encoded_bases=input_encoded_bases)
+            return self.projections[key](source)
+
         if self.fused_qkvzba:
-            packed = self.projections["in_proj_qkvzba"](source)
+            packed = _run_input_proj("in_proj_qkvzba")
             qkvz, ba = packed.split((qkvz_dim, ba_dim), dim=-1)
         elif self.parallel_projections is not None:
             qkvz, ba = self.parallel_projections(source)
         else:
-            qkvz = self.projections["in_proj_qkvz"](source) if self.fused_qkvz else None
+            qkvz = _run_input_proj("in_proj_qkvz") if self.fused_qkvz else None
             if qkvz is None:
-                projected = self.projections["in_proj_qkv"](source)
-                z = self.projections["in_proj_z"](source)
-            ba = self.projections["in_proj_ba"](source)
+                projected = _run_input_proj("in_proj_qkv")
+                z = _run_input_proj("in_proj_z")
+            ba = _run_input_proj("in_proj_ba")
         if qkvz is not None:
             projected, z = qkvz.split((conv_dim, v_dim), dim=-1)
         b, a = ba.chunk(2, dim=-1)
@@ -872,14 +919,18 @@ class PreparedGDN:
             return self.projections["out_proj"](gated)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
 
-    def _functional(self, source, *, records=None, metadata=None, partitions=None):
-        projected, z, a, b, qkvz, ba = self.project_input_runtime(source)
+    def _functional(self, source, *, records=None, metadata=None, partitions=None, input_encoded_bases=None):
+        projected, z, a, b, qkvz, ba = self.project_input_runtime(
+            source, input_encoded_bases=input_encoded_bases
+        )
         return self.finish_sequence_runtime(projected, z, a, b, qkvz=qkvz, ba=ba,
                                             records=records, metadata=metadata, partitions=partitions)
 
-    def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None,
+                 input_encoded_bases=None) -> torch.Tensor:
         if getattr(self, "_functional_requested", False):
-            return self._functional(source, records=records, metadata=metadata, partitions=partitions)
+            return self._functional(source, records=records, metadata=metadata, partitions=partitions,
+                                    input_encoded_bases=input_encoded_bases)
         if records is not None or metadata is not None or partitions is not None:
             raise ValueError("runtime GDN operands require functional execution")
         scratch = self.scratch

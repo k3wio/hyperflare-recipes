@@ -130,7 +130,7 @@ class PreparedSharedExpert(PreparedMLP):
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
-                 gate_source: torch.Tensor | None = None):
+                 gate_source: torch.Tensor | None = None, input_encoded=None):
         if source.ndim != 2 or source.shape[1] not in (2048, 2560) or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, hidden_size]")
         hidden_size = source.shape[1]
@@ -152,9 +152,18 @@ class PreparedSharedExpert(PreparedMLP):
                 raise ValueError(f"shared expert {field} requires contiguous BF16 [{tokens}, {width}] on {device}")
             setattr(self, field, tensor)
         self.scratch = scratch
+        from hyperflare_recipes.components import sm103
+
+        self.accepts_input_encoded = (
+            input_encoded is not None
+            and not sm103.is_sm103(device)
+            and projection_workspace is not None
+            and isinstance(weights.gate_up, blockscaled.MXFP8LinearWeight)
+        )
         super().__init__(source, MLPWeights(weights.gate_up, weights.down), self.gate_up,
             self.intermediate, self.projected, session=session, name=name,
-            workspace=projection_workspace, activation_mode="auto")
+            workspace=projection_workspace, activation_mode="auto",
+            encoded=input_encoded if self.accepts_input_encoded else None)
         self.output = scratch.output
         gate_input = source if gate_source is None else gate_source
         if (gate_input.ndim != 2 or gate_input.shape[1] != hidden_size or gate_input.dtype != torch.bfloat16
@@ -170,10 +179,14 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = self.gate_logits = self.projected = None
         return self
 
-    def project_mlp_runtime(self, source):
+    def project_mlp_runtime(self, source, *, encoded_bases=None):
+        if encoded_bases is not None and getattr(self, "accepts_input_encoded", False):
+            return super().__call__(source, encoded_bases=encoded_bases)
         return super().__call__(source)
 
-    def project_runtime(self, source):
+    def project_runtime(self, source, *, encoded_bases=None):
+        if encoded_bases is not None and getattr(self, "accepts_input_encoded", False):
+            return super().__call__(source, encoded_bases=encoded_bases), self.gate_projection(source)
         return super().__call__(source), self.gate_projection(source)
 
     @staticmethod
@@ -194,7 +207,7 @@ class PreparedQwenMoe:
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
                  projection_workspace: ScratchArena | torch.Tensor | None = None, prefill: bool = False,
                  num_valid_tokens: torch.Tensor | None = None, reserve_sms: int = 0,
-                 shard_source: torch.Tensor | None = None):
+                 shard_source: torch.Tensor | None = None, input_encoded=None):
         num_experts, hidden_size = weights.experts.num_experts, weights.experts.hidden_size
         if (num_experts, hidden_size) not in ((512, 2560), (256, 2048)):
             raise ValueError("Qwen MoE requires all 512 experts (hidden 2560) or all 256 experts (hidden 2048)")
@@ -231,15 +244,23 @@ class PreparedQwenMoe:
             session=session, name=f"{name}.router")
         self.routing = PreparedRouter(self.router_logits[:route_tokens], self.router.rows(route_tokens),
             session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
+        will_concurrent_shared = (
+            shard_source is None
+            and source.shape[0] <= 256
+            and isinstance(workspace, ScratchArena)
+            and workspace is projection_workspace
+            and workspace.overlap
+        )
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-            scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source)
+            scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
+            input_encoded=None if (will_concurrent_shared or shard_source is not None) else input_encoded)
+        self.accepts_input_encoded = bool(getattr(self.shared, "accepts_input_encoded", False))
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
             reserve_sms=reserve_sms)
         self.concurrent_shared = None
-        if (shard_source is None and source.shape[0] <= 256 and isinstance(workspace, ScratchArena)
-                and workspace is projection_workspace and workspace.overlap):
+        if will_concurrent_shared:
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),
                 gate_projection=self.shared.gate_projection, session=session, workspace=workspace)
@@ -278,44 +299,87 @@ class PreparedQwenMoe:
         routed = self.experts(source, route_ids, route_weights)
         return self.shared.finish_runtime(projected, gate, routed)
 
+    def _expert_call_kwargs(self, *, num_valid_tokens=None, prequant_a_values=None, prequant_a_scales=None) -> dict:
+        expert_kw: dict = {}
+        if num_valid_tokens is not None:
+            expert_kw["num_valid_tokens"] = num_valid_tokens
+        if (
+            prequant_a_values is not None
+            and prequant_a_scales is not None
+            and getattr(self.experts, "accepts_prequant_mxfp8", False)
+        ):
+            expert_kw["prequant_a_values"] = prequant_a_values.view(torch.uint8)
+            expert_kw["prequant_a_scales"] = prequant_a_scales.view(torch.uint8)
+        return expert_kw
+
     def parts_runtime(
         self,
         source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        input_encoded_bases=None,
+        prequant_a_values=None,
+        prequant_a_scales=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
         if getattr(self.experts, "reduces_into_shared", False):
             raise ValueError("parts_runtime requires separate routed and shared expert outputs")
         if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
+            if input_encoded_bases is not None and getattr(self.shared, "accepts_input_encoded", False):
+                projected, gate = self.shared.project_runtime(source, encoded_bases=input_encoded_bases)
+            else:
+                projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
         logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+        routed = self.experts(
+            source,
+            routes.ids,
+            routes.weights,
+            **self._expert_call_kwargs(
+                num_valid_tokens=num_valid_tokens,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+            ),
+        )
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
         return routed, projected, gate
 
-    def _functional(self, source, *, num_valid_tokens=None, combine_output=True):
+    def _functional(self, source, *, num_valid_tokens=None, combine_output=True,
+                    input_encoded_bases=None, prequant_a_values=None, prequant_a_scales=None):
         if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
+            if input_encoded_bases is not None and getattr(self.shared, "accepts_input_encoded", False):
+                projected, gate = self.shared.project_runtime(source, encoded_bases=input_encoded_bases)
+            else:
+                projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
         logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         if getattr(self.experts, "reduces_into_shared", False):
+            if not combine_output:
+                raise ValueError("combine_output=False is unsupported when routed experts reduce into shared output")
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
             if self.concurrent_shared is not None:
                 projected = self.concurrent_shared.finish(pending, staged.rows)
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+        routed = self.experts(
+            source,
+            routes.ids,
+            routes.weights,
+            **self._expert_call_kwargs(
+                num_valid_tokens=num_valid_tokens,
+                prequant_a_values=prequant_a_values,
+                prequant_a_scales=prequant_a_scales,
+            ),
+        )
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
@@ -323,5 +387,13 @@ class PreparedQwenMoe:
             return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)
 
-    def __call__(self, source: torch.Tensor, *, num_valid_tokens=None, combine_output=True) -> torch.Tensor:
-        return self._functional(source, num_valid_tokens=num_valid_tokens, combine_output=combine_output)
+    def __call__(self, source: torch.Tensor, *, num_valid_tokens=None, combine_output=True,
+                 input_encoded_bases=None, prequant_a_values=None, prequant_a_scales=None) -> torch.Tensor:
+        return self._functional(
+            source,
+            num_valid_tokens=num_valid_tokens,
+            combine_output=combine_output,
+            input_encoded_bases=input_encoded_bases,
+            prequant_a_values=prequant_a_values,
+            prequant_a_scales=prequant_a_scales,
+        )

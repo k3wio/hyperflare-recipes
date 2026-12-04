@@ -48,6 +48,19 @@ def normalization_gain(module):
     return gain
 
 
+def make_mxfp8_encoded_bases(
+    a_values: torch.Tensor,
+    a_scales: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build ``(values, scale_rows, scale_mma)`` bases from gate-emitted MXFP8 outputs."""
+    from hyperflare_recipes.components.mhc_overlap import pack_mxfp8_scale_mma
+
+    rows, hidden = a_values.shape
+    scale_rows = a_scales.view(1, rows, hidden // 32)
+    scale_mma = pack_mxfp8_scale_mma(a_scales, hidden)
+    return a_values, scale_rows, scale_mma
+
+
 def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
     if module.block_inject_weight is None:
         return module.input_mix_weight_down.weight
@@ -153,6 +166,9 @@ class PreparedHyperconnection:
         runtime=None,
         coordinator=None,
         allow_triton_gate: bool = False,
+        emit_mxfp8: bool = False,
+        a_values: torch.Tensor | None = None,
+        a_scales: torch.Tensor | None = None,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -210,6 +226,7 @@ class PreparedHyperconnection:
         down_output = scratch.projected_down if self.injection is None else scratch.down_and_injection
         self.down = UnquantizedProjection(scratch.normalized, packed_down_projection(module),
             down_output, session=session, name=f"{name}.down")
+        self.emit_mxfp8 = bool(emit_mxfp8) and not sharded
         if sharded:
             self.gate = PreparedShardedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace, scratch.gate_logits,
@@ -217,7 +234,10 @@ class PreparedHyperconnection:
         else:
             self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
-                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate)
+                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
+                emit_mxfp8=self.emit_mxfp8,
+                a_values=a_values if self.emit_mxfp8 else None,
+                a_scales=a_scales if self.emit_mxfp8 else None)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -321,6 +341,22 @@ class PreparedHyperconnection:
                                                   self.plans["scaled_silu"].handle)
         return self.gate(bottleneck, normalized), injection
 
+    def mix_runtime_mxfp8(self, residual, normalized=None):
+        if normalized is None:
+            normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
+            torch.ops.b12x.hyperconnection_grouped_rmsnorm(
+                residual, self.norm_gain, normalized, float(self.eps),
+                self.plans["grouped_rmsnorm"].handle, False)
+        projected = self.down(normalized)
+        injection = projected[:, self.lowrank:self.lowrank + 4] if self.has_injection else None
+        bottleneck = torch.empty((self.tokens, self.lowrank), dtype=torch.bfloat16, device=residual.device)
+        torch.ops.b12x.hyperconnection_scaled_silu(projected[:, :self.lowrank], bottleneck,
+                                                  self.plans["scaled_silu"].handle)
+        if getattr(self, "emit_mxfp8", False):
+            mixed, a_values, a_scales = self.gate.call_mxfp8(bottleneck, normalized)
+            return mixed, injection, a_values, a_scales
+        return self.gate(bottleneck, normalized), injection, None, None
+
     def combine_runtime(self, residual, block_output, injection):
         combined = torch.empty_like(residual)
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
@@ -366,6 +402,20 @@ class PreparedHyperconnection:
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
+    def combine_mix_runtime_mxfp8(self, residual, block_output, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            block_output,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down,
+        )
+        if getattr(self.following, "emit_mxfp8", False):
+            mixed, a_values, a_scales = self.following.gate.call_mxfp8(bottleneck, normalized)
+            return combined, mixed, next_injection, a_values, a_scales
+        return combined, self.following.gate(bottleneck, normalized), next_injection, None, None
+
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
@@ -378,3 +428,19 @@ class PreparedHyperconnection:
             shared_gate=shared_gate,
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
+
+    def combine_mix_mlp_runtime_mxfp8(self, residual, routed, shared_projected, shared_gate, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            routed,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down_mlp,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+        if getattr(self.following, "emit_mxfp8", False):
+            mixed, a_values, a_scales = self.following.gate.call_mxfp8(bottleneck, normalized)
+            return combined, mixed, next_injection, a_values, a_scales
+        return combined, self.following.gate(bottleneck, normalized), next_injection, None, None
