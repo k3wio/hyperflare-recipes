@@ -53,6 +53,24 @@ def _run_decoder_logits(dec, logits_out):
         logits_out.copy_(logits)
 
 
+def _requires_sm120() -> torch.device:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 (compute capability 12.0)")
+    return device
+
+
+def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return (
+        (actual.float() - expected.float()).norm()
+        / expected.float().norm().clamp_min(1e-6)
+    ).item()
+
+
 def _requires_tp2():
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1":
         pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and FLARE_RUN_TP_CUDA_TESTS=1")
@@ -1148,19 +1166,23 @@ def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_que
                     assert torch.cuda.memory_allocated(device) == mem_before
                     pipe_logits = pipe_logits_out
 
-                    for layer_idx, conv_tol, rec_tol in ((1, 6e-2, 1e-1), (2, 1.1e-1, 1.6e-1)):
+                    # Synthetic multi-layer GDN recurrence amplifies per-layer BF16 rounding between
+                    # unpipelined sharded-shared ref_dec and 2-microbatch mxfp8_ba + a4_routes +
+                    # local_shared pipe_dec (measured SM120 drift: L1 conv ~0.046 / rec ~0.075,
+                    # L2 conv ~0.086 / rec ~0.133); direct per-component parity is asserted separately.
+                    for layer_idx, conv_tol, rec_tol in ((1, 5.5e-2, 8.5e-2), (2, 9.5e-2, 1.4e-1)):
                         conv_ref = ref_pool.gdn[layer_idx].convolution[1]
                         conv_pipe = pipe_pool.gdn[layer_idx].convolution[1]
                         conv_repeat = rel_l2(ref_conv_2[layer_idx], conv_ref)
                         conv_rel = rel_l2(conv_pipe, conv_ref)
-                        assert conv_rel <= min(0.15, max(conv_tol, 2.5 * conv_repeat)), (
+                        assert conv_rel <= min(0.12, max(conv_tol, 2.5 * conv_repeat)), (
                             f"{mode_label}/{step_label} L{layer_idx} conv rel={conv_rel:.6f} (repeat={conv_repeat:.6f})"
                         )
                         rec_ref = ref_pool.gdn[layer_idx].recurrent[1]
                         rec_pipe = pipe_pool.gdn[layer_idx].recurrent[1]
                         rec_repeat = rel_l2(ref_rec_2[layer_idx], rec_ref)
                         rec_rel = rel_l2(rec_pipe, rec_ref)
-                        assert rec_rel <= min(0.20, max(rec_tol, 2.5 * rec_repeat)), (
+                        assert rec_rel <= min(0.15, max(rec_tol, 2.5 * rec_repeat)), (
                             f"{mode_label}/{step_label} L{layer_idx} rec rel={rec_rel:.6f} (repeat={rec_repeat:.6f})"
                         )
 
@@ -1169,7 +1191,7 @@ def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_que
                     assert torch.equal(pipe_qsa.raw_interval_start_positions, ref_qsa.raw_interval_start_positions)
                     c_repeat = rel_l2(ref_comp_k_2, ref_qsa.compressed_k_cache)
                     c_rel = rel_l2(pipe_qsa.compressed_k_cache, ref_qsa.compressed_k_cache)
-                    assert c_rel <= min(0.15, max(1.3e-1, 2.5 * c_repeat)), (
+                    assert c_rel <= max(2e-3, 2.5 * c_repeat) and c_rel < 0.15, (
                         f"{mode_label}/{step_label}: compressed_k_cache rel={c_rel:.6f} (repeat={c_repeat:.6f})"
                     )
                     if sample:
@@ -1182,7 +1204,7 @@ def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_que
                         )
                         logit_repeat = rel_l2(ref_logits_2, ref_logits)
                         logit_rel = rel_l2(pipe_logits, ref_logits)
-                        assert logit_rel <= min(0.20, max(1.5e-1, 2.5 * logit_repeat)), (
+                        assert logit_rel <= max(2e-3, 2.5 * logit_repeat) and logit_rel < 0.15, (
                             f"{mode_label}/{step_label}: logits rel={logit_rel:.6f} (repeat={logit_repeat:.6f})"
                         )
             finally:
@@ -1215,3 +1237,432 @@ def test_qwen38_pipelined_prefill_a4_terminal_qsa_branches_tp2():
             join=True,
         )
         assert errors.empty(), errors.get()
+
+
+@pytest.mark.parametrize("tokens", [130, 2048])
+def test_routed_experts_a4_prequant_shard_pack_cuda_bit_exact(tokens):
+    """Direct SM120 parity: shard A4 quant + pack/unpack + call_a4_prequant is bit-exact vs standard A4 MoE."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.row_shard_pack import pack_a4_routes, unpack_a4_routes
+    from ignition.preparation.scratch import ScratchArena
+
+    device = _requires_sm120()
+    hidden, top_k, num_experts = 2560, 10, 512
+    half = tokens // 2
+    moe_weights = _make_nvfp4_moe_weights(device, world=2, seed=701 + tokens, rank=0, a4_prefill=True)
+
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    ids = torch.zeros((tokens, top_k), dtype=torch.int32, device=device)
+    weights = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32, device=device)
+    output = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    arena = ScratchArena(device)
+
+    with torch.inference_mode(), PreparationSession(device=device, autotune=False, compile_workers=1) as session:
+        experts = PreparedRoutedExperts(
+            source,
+            moe_weights.experts,
+            ids,
+            weights,
+            output,
+            session=session,
+            name=f"a4_prequant_parity:{tokens}",
+            workspace=arena,
+            a4_prefill=True,
+        )
+        assert experts.supports_a4_prequant is True
+        experts.functional(session=session)
+        arena.finalize()
+        arena.freeze()
+        arena.release_preparation()
+        assert experts.accepts_prequant_a4 is True
+        session.freeze()
+
+        for step in range(2):
+            gen = torch.Generator(device="cpu").manual_seed(1400 + tokens + step * 37)
+            x = (torch.randn((tokens, hidden), generator=gen) * 0.25).bfloat16().to(device)
+            router_logits = torch.randn((tokens, num_experts), generator=gen)
+            top_vals, top_ids = torch.topk(router_logits, k=top_k, dim=-1)
+            r_ids = top_ids.to(torch.int32).to(device).contiguous()
+            r_wts = torch.softmax(top_vals.float(), dim=-1).to(device).contiguous()
+
+            ref = experts(x, r_ids, r_wts)
+
+            xq0, xsf0 = experts.a4_quant_shard(x[:half].contiguous())
+            xq1, xsf1 = experts.a4_quant_shard(x[half:].contiguous())
+            p0 = pack_a4_routes(xq0, xsf0, r_ids[:half].contiguous(), r_wts[:half].contiguous())
+            p1 = pack_a4_routes(xq1, xsf1, r_ids[half:].contiguous(), r_wts[half:].contiguous())
+            gathered = torch.cat((p0, p1), dim=0).contiguous()
+            xq_g, xsf_g, ids_g, wts_g = unpack_a4_routes(gathered, hidden=hidden, top_k=top_k)
+            actual = experts.call_a4_prequant(xq_g, xsf_g, ids_g, wts_g)
+            actual_repeat = experts.call_a4_prequant(xq_g, xsf_g, ids_g, wts_g)
+
+            assert torch.isfinite(ref).all()
+            assert torch.isfinite(actual).all()
+            assert torch.equal(ids_g, r_ids)
+            assert torch.equal(wts_g.view(torch.int32), r_wts.view(torch.int32))
+            assert torch.equal(actual, ref)
+            assert torch.equal(actual_repeat, actual)
+
+
+@pytest.mark.parametrize("tokens", [130, 2048])
+def test_gdn_replicated_in_proj_ba_shard_unpack_cuda_parity(tokens):
+    """Direct SM120 parity: replicated in_proj_ba shard + MXFP8 pack/unpack matches both TP2 ranks."""
+    import torch.nn.functional as F
+    from b12x.preparation import PreparationSession
+    from b12x.quantization import mxfp8
+    from transformers import Qwen4ExpConfig, Qwen4ExpForConditionalGeneration
+    from hyperflare_recipes.components.gated_delta import GDNScratch, GDNState, PreparedGDN
+    from hyperflare_recipes.components.model import canonical_tree
+    from hyperflare_recipes.components.row_shard_pack import (
+        packed_mxfp8_columns,
+        unpack_mxfp8_to_encoded_bases,
+        write_extra_into_packed_mxfp8,
+    )
+    from hyperflare_recipes.recipes.qwen38.decoder import _ba_col_offset_i32
+    from ignition.preparation.scratch import ScratchArena
+
+    device = _requires_sm120()
+    world, hidden, ba_full = 2, 2560, 96
+    ba_local = ba_full // world
+    shard_tokens = tokens // world
+    total_cols = packed_mxfp8_columns(hidden, extra_bf16_cols=ba_full)
+
+    text_cfg = {
+        "model_type": "qwen4_exp_text",
+        "vocab_size": 248320,
+        "hidden_size": hidden,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "full_attention_interval": 4,
+        "layer_types": ["linear_attention"],
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "rms_norm_eps": 1e-6,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_value_head_dim": 128,
+        "output_gate_type": "sigmoid",
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 128,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 4,
+        "moe_intermediate_size": 640,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "ple_conv_kernel_size": 4,
+        "ple_embed_dim": hidden,
+        "ple_layer_ids": [1],
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 20000000,
+        "make_ngram_vocab_size_divisible_by": 128,
+        "eos_token_id": 248044,
+        "bos_token_id": 248044,
+        "rope_parameters": {
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000,
+            "rope_type": "default",
+        },
+        "mtp_num_hidden_layers": 0,
+    }
+    tree = canonical_tree(Qwen4ExpForConditionalGeneration, Qwen4ExpConfig(text_config=text_cfg))
+    la = tree.model.language_model.layers[0].linear_attn
+    la.num_k_heads //= world
+    la.num_v_heads //= world
+    la.conv_dim //= world
+    g_mod = torch.Generator(device="cpu").manual_seed(808 + tokens)
+    la.A_log = torch.nn.Parameter(
+        (torch.randn((48 // world,), generator=g_mod) * 0.1 - 1.0).float().to(device), requires_grad=False
+    )
+    la.dt_bias = torch.nn.Parameter(
+        (torch.randn((48 // world,), generator=g_mod) * 0.1).bfloat16().to(device), requires_grad=False
+    )
+    la.norm.weight = torch.nn.Parameter(torch.ones((128,), dtype=torch.float32, device=device), requires_grad=False)
+    la.conv1d.weight = torch.nn.Parameter(
+        (torch.randn((10240 // world, 1, 4), generator=g_mod) * 0.1).bfloat16().to(device), requires_grad=False
+    )
+
+    # Assemble rank-0 and rank-1 in_proj_ba matching QwenWeightLoader.load_gdn_projections ([b_r0, a_r0, b_r1, a_r1]).
+    g_ba = torch.Generator(device="cpu").manual_seed(909 + tokens)
+    w_b_full = (torch.randn((48, hidden), generator=g_ba) * 0.02).bfloat16().to(device)
+    w_a_full = (torch.randn((48, hidden), generator=g_ba) * 0.02).bfloat16().to(device)
+    w_ba_by_rank = [
+        torch.cat((w_b_full[r * 24 : (r + 1) * 24], w_a_full[r * 24 : (r + 1) * 24]), dim=0).contiguous()
+        for r in range(world)
+    ]
+    w_ba_replicated = torch.cat(w_ba_by_rank, dim=0).contiguous()
+    qkvz_by_rank = [
+        _make_mxfp8_weight(16384 // world, hidden, device, torch.Generator(device="cpu").manual_seed(950 + r * 17))
+        for r in range(world)
+    ]
+    out_by_rank = [
+        _make_mxfp8_weight(hidden, 6144 // world, device, torch.Generator(device="cpu").manual_seed(990 + r * 17))
+        for r in range(world)
+    ]
+
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    state = GDNState.allocate(2, device, world_size=world)
+    meta = DeltaMetadata.allocate(1, device)
+    scratch = GDNScratch.allocate(tokens, device, world_size=world)
+    values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+    input_encoded = mxfp8.dense_rows_from_bases(
+        torch.zeros(values_shape, dtype=torch.float8_e4m3fn, device=device),
+        torch.zeros(row_shape, dtype=torch.uint8, device=device),
+        torch.zeros(mma_shape, dtype=torch.uint8, device=device),
+    )
+
+    arena = ScratchArena(device)
+    with torch.inference_mode(), PreparationSession(device=device, autotune=False, compile_workers=1) as session:
+        gdn_packed = []
+        gdn_ref = []
+        for r in range(world):
+            projs_packed = {
+                "in_proj_qkvz": qkvz_by_rank[r],
+                "in_proj_ba": w_ba_by_rank[r],
+                "in_proj_ba_replicated": w_ba_replicated,
+                "out_proj": out_by_rank[r],
+            }
+            projs_ref = {
+                "in_proj_qkvz": qkvz_by_rank[r],
+                "in_proj_ba": w_ba_by_rank[r],
+                "out_proj": out_by_rank[r],
+            }
+            gp = PreparedGDN(
+                la, projs_packed, source, scratch, state, meta,
+                mode="prefill", session=session, name=f"gdn_ba_packed_r{r}:{tokens}",
+                workspace=arena, projection_workspace=arena,
+                input_encoded=input_encoded, ba_shard_tokens=shard_tokens,
+            )
+            gr = PreparedGDN(
+                la, projs_ref, source, scratch, state, meta,
+                mode="prefill", session=session, name=f"gdn_ba_ref_r{r}:{tokens}",
+                workspace=arena, projection_workspace=arena,
+            )
+            assert gp.accepts_input_encoded is True
+            assert gp.all_inputs_encoded is False
+            assert gp.ba_shard_projection is not None
+            gp.functional(session=session)
+            gr.functional(session=session)
+            gdn_packed.append(gp)
+            gdn_ref.append(gr)
+        arena.finalize()
+        arena.freeze()
+        arena.release_preparation()
+        session.freeze()
+
+        off_by_rank = [
+            torch.tensor([_ba_col_offset_i32(r, world, ba_full)], dtype=torch.int32, device=device)
+            for r in range(world)
+        ]
+        for step in range(2):
+            gen = torch.Generator(device="cpu").manual_seed(1600 + tokens + step * 41)
+            x = (torch.randn((tokens, hidden), generator=gen) * 0.25).bfloat16().to(device)
+            x_shards = (x[:shard_tokens].contiguous(), x[shard_tokens:].contiguous())
+
+            ba_shards = []
+            packed_shards = []
+            for r in range(world):
+                q_sh = mxfp8.quantize_mxfp8_rows_torch(x_shards[r])
+                packed_u8 = torch.zeros((shard_tokens, total_cols * 2), dtype=torch.uint8, device=device)
+                packed_u8[:, :hidden].copy_(q_sh.values.view(torch.uint8))
+                packed_u8[:, hidden : hidden + hidden // 32].copy_(
+                    q_sh.scale_rows.view(torch.uint8).reshape(shard_tokens, hidden // 32)
+                )
+                packed_bf16 = packed_u8.view(torch.bfloat16)
+                ba_sh = gdn_packed[r].project_ba_shard_runtime(x_shards[r])
+                write_extra_into_packed_mxfp8(packed_bf16, ba_sh, hidden=hidden)
+                ba_shards.append(ba_sh)
+                packed_shards.append(packed_bf16)
+
+            gathered = torch.cat(packed_shards, dim=0).contiguous()
+            expected_mxfp8 = mxfp8.quantize_mxfp8_rows_torch(x)
+            expected_mma = mxfp8.dense_scale_storage(expected_mxfp8.scale_mma)
+
+            unpacked_ba_by_rank = []
+            for r in range(world):
+                bases_r, ba_unpacked_r = unpack_mxfp8_to_encoded_bases(
+                    gathered,
+                    hidden=hidden,
+                    extra_bf16_cols=ba_full,
+                    extra_slice_cols=ba_local,
+                    extra_col_offset_i32=off_by_rank[r],
+                )
+                bases_r_rep, ba_unpacked_r_rep = unpack_mxfp8_to_encoded_bases(
+                    gathered,
+                    hidden=hidden,
+                    extra_bf16_cols=ba_full,
+                    extra_slice_cols=ba_local,
+                    extra_col_offset_i32=off_by_rank[r],
+                )
+                assert torch.equal(ba_unpacked_r_rep.view(torch.uint16), ba_unpacked_r.view(torch.uint16))
+                assert torch.equal(bases_r[0].view(torch.uint8), expected_mxfp8.values.view(torch.uint8))
+                assert torch.equal(bases_r[1], expected_mxfp8.scale_rows.view(torch.uint8))
+                assert torch.equal(bases_r[2], expected_mma)
+
+                # Exact pack -> gather -> rank-slice unpack bit-exactness against local shard projections.
+                expected_ba_slice = torch.cat(
+                    (
+                        ba_shards[0][:, r * ba_local : (r + 1) * ba_local],
+                        ba_shards[1][:, r * ba_local : (r + 1) * ba_local],
+                    ),
+                    dim=0,
+                )
+                assert torch.equal(ba_unpacked_r.view(torch.uint16), expected_ba_slice.view(torch.uint16))
+
+                p_proj, p_z, p_a, p_b, p_qkvz, p_ba = gdn_packed[r].project_input_runtime(
+                    x, input_encoded_bases=bases_r, precomputed_ba=ba_unpacked_r
+                )
+                r_proj, r_z, r_a, r_b, r_qkvz, r_ba = gdn_ref[r].project_input_runtime(x)
+
+                assert torch.isfinite(p_qkvz).all() and torch.isfinite(p_ba).all()
+                assert torch.equal(p_qkvz, r_qkvz)
+                assert torch.equal(p_proj, r_proj) and torch.equal(p_z, r_z)
+                assert torch.equal(p_b.view(torch.uint16), ba_unpacked_r[:, :24].view(torch.uint16))
+                assert torch.equal(p_a.view(torch.uint16), ba_unpacked_r[:, 24:].view(torch.uint16))
+
+                # Direct parity against unpacked column-sharded in_proj_ba and FP32 matmul on each rank.
+                torch.testing.assert_close(p_ba, r_ba, atol=1e-2, rtol=1e-2)
+                assert _rel_l2(p_ba, r_ba) < 5e-3
+                assert _rel_l2(p_b, r_b) < 5e-3
+                assert _rel_l2(p_a, r_a) < 5e-3
+                fp32_ba = x.float() @ w_ba_by_rank[r].float().T
+                cos_ba = F.cosine_similarity(p_ba.float().flatten(), fp32_ba.flatten(), dim=0).item()
+                assert cos_ba > 0.9999, f"rank {r} in_proj_ba cosine sim vs FP32={cos_ba:.6f}"
+                unpacked_ba_by_rank.append(ba_unpacked_r)
+
+            assert not torch.equal(
+                unpacked_ba_by_rank[0].view(torch.uint16), unpacked_ba_by_rank[1].view(torch.uint16)
+            ), "rank 0 and rank 1 unpacked identical in_proj_ba slices"
+
+
+@pytest.mark.parametrize("tokens", [130, 2048])
+def test_shared_expert_replicated_vs_sharded_cuda_parity(tokens):
+    """Direct SM120 parity: row-local replicated shared_expert matches TP2-sharded sum within BF16 rounding."""
+    import torch.nn.functional as F
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.recipes.qwen38.moe import PreparedSharedExpert, SharedExpertWeights
+    from ignition.preparation.scratch import ScratchArena
+
+    device = _requires_sm120()
+    world, hidden, intermediate = 2, 2560, 640
+    local = intermediate // world
+    shard_tokens = tokens // world
+
+    gen = torch.Generator(device="cpu").manual_seed(1103 + tokens)
+    w_gate_full = (torch.randn((intermediate, hidden), generator=gen) * 0.02).to(torch.float8_e4m3fn).to(device)
+    w_up_full = (torch.randn((intermediate, hidden), generator=gen) * 0.02).to(torch.float8_e4m3fn).to(device)
+    w_down_full = (torch.randn((hidden, intermediate), generator=gen) * 0.02).to(torch.float8_e4m3fn).to(device)
+    s_gate_full = torch.randint(126, 129, (intermediate, hidden // 32), generator=gen, dtype=torch.uint8).to(device)
+    s_up_full = torch.randint(126, 129, (intermediate, hidden // 32), generator=gen, dtype=torch.uint8).to(device)
+    s_down_full = torch.randint(126, 129, (hidden, intermediate // 32), generator=gen, dtype=torch.uint8).to(device)
+    gate = (torch.randn((1, hidden), generator=gen) * 0.05).bfloat16().to(device)
+
+    shared_by_rank = []
+    for r in range(world):
+        r0, r1 = r * local, (r + 1) * local
+        s0, s1 = r0 // 32, r1 // 32
+        sh_gu = torch.cat((w_gate_full[r0:r1], w_up_full[r0:r1]), dim=0).contiguous()
+        sh_gu_s = torch.cat((s_gate_full[r0:r1], s_up_full[r0:r1]), dim=0).contiguous()
+        sh_dn = w_down_full[:, r0:r1].contiguous()
+        sh_dn_s = s_down_full[:, s0:s1].contiguous()
+        shared_by_rank.append(
+            SharedExpertWeights(
+                gate_up=pack_weight(sh_gu, sh_gu_s, recipe="mxfp8"),
+                down=pack_weight(sh_dn, sh_dn_s, recipe="mxfp8"),
+                gate=gate,
+            )
+        )
+    shared_rep = SharedExpertWeights(
+        gate_up=pack_weight(
+            torch.cat((w_gate_full, w_up_full), dim=0).contiguous(),
+            torch.cat((s_gate_full, s_up_full), dim=0).contiguous(),
+            recipe="mxfp8",
+        ),
+        down=pack_weight(w_down_full, s_down_full, recipe="mxfp8"),
+        gate=gate,
+    )
+
+    def dequant_mxfp8(w_fp8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+        return w_fp8.float() * torch.exp2(scale_u8.float() - 127.0).repeat_interleave(32, dim=-1)
+
+    w_gate_f32 = dequant_mxfp8(w_gate_full, s_gate_full)
+    w_up_f32 = dequant_mxfp8(w_up_full, s_up_full)
+    w_down_f32 = dequant_mxfp8(w_down_full, s_down_full)
+
+    source_full = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+    source_shard = torch.zeros((shard_tokens, hidden), dtype=torch.bfloat16, device=device)
+
+    arena = ScratchArena(device)
+    with torch.inference_mode(), PreparationSession(device=device, autotune=False, compile_workers=1) as session:
+        sharded_r0 = PreparedSharedExpert(
+            source_full, shared_by_rank[0], session=session, name=f"shared_sh_r0:{tokens}",
+            projection_workspace=arena,
+        )
+        sharded_r1 = PreparedSharedExpert(
+            source_full, shared_by_rank[1], session=session, name=f"shared_sh_r1:{tokens}",
+            projection_workspace=arena,
+        )
+        local_rep = PreparedSharedExpert(
+            source_shard, shared_rep, session=session, name=f"shared_rep:{tokens}",
+            projection_workspace=arena,
+        )
+        sharded_r0.functional(session=session)
+        sharded_r1.functional(session=session)
+        local_rep.functional(session=session)
+        arena.finalize()
+        arena.freeze()
+        arena.release_preparation()
+        session.freeze()
+
+        for step in range(2):
+            step_gen = torch.Generator(device="cpu").manual_seed(1800 + tokens + step * 53)
+            x = (torch.randn((tokens, hidden), generator=step_gen) * 0.25).bfloat16().to(device)
+            x0, x1 = x[:shard_tokens].contiguous(), x[shard_tokens:].contiguous()
+
+            def run_sharded():
+                p0, g0 = sharded_r0.project_runtime(x)
+                p1, g1 = sharded_r1.project_runtime(x)
+                return sharded_r0.finish_runtime(p0, g0) + sharded_r1.finish_runtime(p1, g1)
+
+            def run_replicated():
+                p0, g0 = local_rep.project_runtime(x0)
+                p1, g1 = local_rep.project_runtime(x1)
+                return torch.cat(
+                    (local_rep.finish_runtime(p0, g0), local_rep.finish_runtime(p1, g1)), dim=0
+                )
+
+            ref_sharded = run_sharded()
+            ref_sharded_2 = run_sharded()
+            actual_rep = run_replicated()
+            actual_rep_2 = run_replicated()
+
+            assert torch.isfinite(ref_sharded).all()
+            assert torch.isfinite(actual_rep).all()
+
+            ref_repeat = _rel_l2(ref_sharded_2, ref_sharded)
+            rep_repeat = _rel_l2(actual_rep_2, actual_rep)
+            assert rep_repeat <= 1e-3, f"step {step}: replicated repeat rel_l2={rep_repeat:.6f}"
+            rel = _rel_l2(actual_rep, ref_sharded)
+            cos = F.cosine_similarity(actual_rep.float().flatten(), ref_sharded.float().flatten(), dim=0).item()
+            assert rel <= max(8e-3, 2.5 * max(ref_repeat, rep_repeat)), (
+                f"step {step}: rel_l2={rel:.6f} (ref_repeat={ref_repeat:.6f}, rep_repeat={rep_repeat:.6f})"
+            )
+            assert cos > 0.9999, f"step {step}: cosine_sim={cos:.6f}"
+
+            x_f32 = x.float()
+            fp32_inter = F.silu(x_f32 @ w_gate_f32.T) * (x_f32 @ w_up_f32.T)
+            fp32_ref = (fp32_inter @ w_down_f32.T) * torch.sigmoid(x_f32 @ gate.float().T)
+            fp32_rel = _rel_l2(actual_rep, fp32_ref)
+            fp32_cos = F.cosine_similarity(actual_rep.float().flatten(), fp32_ref.flatten(), dim=0).item()
+            assert fp32_rel < 0.05 and fp32_cos > 0.998, (
+                f"step {step}: replicated shared_expert vs FP32 rel_l2={fp32_rel:.6f}, cos={fp32_cos:.6f}"
+            )
