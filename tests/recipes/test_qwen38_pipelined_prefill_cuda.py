@@ -473,17 +473,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, tokens: int, cache_dir:
     try:
         coordinator = CollectivePreparation(group)
         shard = TensorParallelShard(rank, world)
-        # Exercise a4_routes + overlapped replicated shared_expert on layers 1..3 and bf16_routes fallback on layer 4.
-        weights = _make_mini_model_weights(device, shard, num_layers=5, a4_prefill_layers=(1, 2, 3))
-        # Assemble replicated in_proj_ba on layer 1 (mxfp8_ba packed path) without
-        # perturbing the per-layer RNG stream; layer 2 has MXFP8 in_proj_ba (pure mxfp8 GDN),
-        # layer 3 is pure MXFP8 QSA (mxfp8), and layer 4 omits in_proj_ba_replicated (bf16 fallback).
-        local_ba = weights.layers[1].attention["in_proj_ba"].cpu()
-        gathered_ba = [torch.empty_like(local_ba) for _ in range(world)]
-        dist.all_gather(gathered_ba, local_ba, group=group)
-        weights.layers[1].attention["in_proj_ba_replicated"] = torch.cat(
-            gathered_ba, dim=0
-        ).contiguous().to(device)
+        weights = _make_mini_model_weights(device, shard, num_layers=5)
         context = 16384
         num_pages = 256
         slots = 4
@@ -586,7 +576,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, tokens: int, cache_dir:
         if expect_row_shard:
             # verification=True disables allow_triton_gate, keeping attention AllGathers in BF16,
             # hyperconnection gates on the non-Triton b12x path, and FFN gathers on bf16_routes
-            # with local_shared disabled even when weights carry a4_prefill + shared_replicated.
+            # with local_shared disabled.
             assert [pack.mode for pack in pipe_decoder.row_shard_att_pack] == ["bf16"] * 5
             assert pipe_decoder.ba_col_offset_i32 is None
             assert all(layer[0].gate.implementation is None for layer in pipe_decoder.layers)
@@ -772,7 +762,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, tokens: int, cache_dir:
                 )
                 logit_repeat = rel_l2(ref_logits_2, ref_logits)
                 logit_rel = rel_l2(g_logits, ref_logits)
-                assert logit_rel <= max(2e-3, 2.5 * logit_repeat) and logit_rel < 0.20, (
+                assert logit_rel <= max(2e-3, 2.5 * logit_repeat) and logit_rel < 0.15, (
                     f"{label}: logits rel_l2={logit_rel:.6f} (repeat={logit_repeat:.6f})"
                 )
                 draft_repeat = rel_l2(ref_draft_2, ref_draft)
@@ -965,7 +955,8 @@ def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_que
             qsa_st.raw_rope_positions.copy_(rrp)
             qsa_st.raw_interval_start_positions.copy_(risp)
 
-        # Verify verification=True disables both MXFP8 and A4/local_shared paths even with a4_prefill weights.
+        # Verify verification=True disables MXFP8/BA packing, Triton gates, and A4/local_shared paths
+        # even when weights carry a4_prefill, shared_replicated, and in_proj_ba_replicated.
         if expect_row_shard:
             v_pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=0, world_size=world)
             v_req = DeviceRequestState.allocate(device, capacity=slots)
@@ -994,6 +985,8 @@ def _tp2_a4_terminal_qsa_worker(rank: int, world: int, cache_dir: str, error_que
                     qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
                 )
                 assert [pack.mode for pack in v_dec.row_shard_att_pack] == ["bf16"] * 4
+                assert v_dec.ba_col_offset_i32 is None
+                assert all(layer[0].gate.implementation is None for layer in v_dec.layers)
                 assert v_dec.row_shard_ffn_pack == ["bf16_routes"] * 4
                 assert all(layer[3].local_shared is None for layer in v_dec.layers)
             del v_dec, v_arena, v_scratch, v_state, v_comp, v_cache, v_in, v_req, v_pool
