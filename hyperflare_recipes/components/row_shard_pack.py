@@ -105,6 +105,7 @@ def _unpack_mxfp8_extra_to_bases_kernel(
     H_I32: tl.constexpr,
     K_TILES: tl.constexpr,
     K_TILES_POW2: tl.constexpr,
+    EXTRA_BF16_I32: tl.constexpr,
     EXTRA_SLICE_I32: tl.constexpr,
     EXTRA_SLICE_POW2: tl.constexpr,
     TOTAL_I32: tl.constexpr,
@@ -132,9 +133,10 @@ def _unpack_mxfp8_extra_to_bases_kernel(
         col_off = tl.load(EXTRA_COL_OFF_I32_PTR).to(tl.int64)
         ex = tl.arange(0, EXTRA_SLICE_POW2).to(tl.int64)
         ex_mask = ex < EXTRA_SLICE_I32
+        ex_load_mask = ex_mask & (col_off >= 0) & (col_off + ex < EXTRA_BF16_I32)
         tl.store(
             EXTRA_OUT + row * EXTRA_SLICE_I32 + ex,
-            tl.load(in_row + H_I32 + K_TILES + col_off + ex, mask=ex_mask),
+            tl.load(in_row + H_I32 + K_TILES + col_off + ex, mask=ex_load_mask, other=0),
             mask=ex_mask,
         )
     else:
@@ -266,6 +268,7 @@ def unpack_mxfp8_to_encoded_bases(
     total_i32 = total_bf16_cols // 2
     kt_pow2 = triton.next_power_of_2(k_tiles)
     if has_extra:
+        ex_bf16_i32 = extra_bf16_cols // 2
         ex_slice_i32 = extra_slice_cols // 2
         extra_out = torch.empty((rows, extra_slice_cols), dtype=torch.bfloat16, device=dev)
         torch.library.wrap_triton(_unpack_mxfp8_extra_to_bases_kernel)[(padded_rows,)](
@@ -279,6 +282,7 @@ def unpack_mxfp8_to_encoded_bases(
             h_i32,
             k_tiles,
             kt_pow2,
+            ex_bf16_i32,
             ex_slice_i32,
             triton.next_power_of_2(ex_slice_i32),
             total_i32,
@@ -340,6 +344,9 @@ def warmup_mxfp8_pack(
     sc_rows_full = torch.empty((rows_full, k_tiles), dtype=torch.int32, device=device)
     sc_mma_full = torch.empty((m_tiles, k_tiles, 32, 4), dtype=torch.int32, device=device)
     if extra_slice_cols > 0:
+        if extra_slice_cols % 2 != 0 or extra_slice_cols > extra_bf16_cols:
+            raise ValueError("extra_slice_cols must be even and <= extra_bf16_cols")
+        ex_bf16_i32 = extra_bf16_cols // 2
         ex_slice_i32 = extra_slice_cols // 2
         ex_out = torch.empty((rows_full, ex_slice_i32), dtype=torch.int32, device=device)
         off_ptr = torch.zeros((1,), dtype=torch.int32, device=device)
@@ -351,6 +358,7 @@ def warmup_mxfp8_pack(
             H_I32=h_i32,
             K_TILES=k_tiles,
             K_TILES_POW2=kt_pow2,
+            EXTRA_BF16_I32=ex_bf16_i32,
             EXTRA_SLICE_I32=ex_slice_i32,
             EXTRA_SLICE_POW2=triton.next_power_of_2(ex_slice_i32),
             TOTAL_I32=total_i32,

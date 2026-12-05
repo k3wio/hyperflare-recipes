@@ -201,6 +201,123 @@ def test_pack_unpack_mxfp8_and_extra_cuda_bit_exact(rows, hidden, extra_cols):
         )
 
 
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("hidden,extra_cols", [(2560, 96), (2048, 64)])
+def test_unpack_mxfp8_extra_cuda_oob_offset_bounds(hidden, extra_cols):
+    from hyperflare_recipes.components.mhc_overlap import pack_mxfp8_scale_mma
+    from hyperflare_recipes.components.row_shard_pack import warmup_mxfp8_pack
+
+    dev = _require_cuda()
+    rows = 130
+    slice_cols = extra_cols // 2
+    gen = torch.Generator(device="cpu").manual_seed(613 + hidden + extra_cols)
+    a_vals = (torch.randn((rows, hidden), generator=gen) * 3.0).to(torch.float8_e4m3fn).to(dev)
+    a_scales = torch.randint(100, 150, (rows, hidden // 32), generator=gen, dtype=torch.uint8).to(dev)
+    extra = (torch.randn((rows, extra_cols), generator=gen) * 0.5).bfloat16().to(dev)
+    # Avoid accidental zero words in source extra columns so valid vs. zero-masked lanes are distinct.
+    extra = torch.where(extra == 0, torch.ones_like(extra), extra)
+    expected_mma = pack_mxfp8_scale_mma(a_scales, hidden)
+
+    packed_ip = _populate_packed_mxfp8(a_vals, a_scales, extra_cols=extra_cols)
+    write_extra_into_packed_mxfp8(packed_ip, extra, hidden=hidden)
+    # Poison alignment tail (when present, e.g., 48 B on 2560/96) to verify OOB loads never read tail bytes.
+    ex_end = hidden + hidden // 32 + extra_cols * 2
+    total_bytes = packed_mxfp8_columns(hidden, extra_bf16_cols=extra_cols) * 2
+    if ex_end < total_bytes:
+        packed_ip.view(torch.uint8)[:, ex_end:].fill_(0xA5)
+
+    warmup_mxfp8_pack(
+        rows // 2,
+        rows,
+        hidden=hidden,
+        extra_bf16_cols=extra_cols,
+        extra_slice_cols=slice_cols,
+        device=dev,
+    )
+
+    zero_slice = torch.zeros((rows, slice_cols), dtype=torch.bfloat16, device=dev).view(torch.uint16)
+    partial_off_i32 = (extra_cols - slice_cols) // 2 + 1
+    expected_partial_bf16 = torch.zeros((rows, slice_cols), dtype=torch.bfloat16, device=dev)
+    expected_partial_bf16[:, :-2].copy_(extra[:, partial_off_i32 * 2 : extra_cols])
+    expected_partial = expected_partial_bf16.view(torch.uint16)
+
+    oob_cases = [
+        (-1, zero_slice),
+        (-(slice_cols // 2), zero_slice),
+        (partial_off_i32, expected_partial),
+        (extra_cols // 2, zero_slice),
+        (1_000_000, zero_slice),
+    ]
+    for bad_off, expected_u16 in oob_cases:
+        # Poison a matching cached allocation so deterministic zeroing is checked against dirty memory.
+        poison = torch.full((rows, slice_cols * 2), 0xA5, dtype=torch.uint8, device=dev)
+        del poison
+        off = torch.tensor([bad_off], dtype=torch.int32, device=dev)
+        (v, sr, sm), ba_slice = unpack_mxfp8_to_encoded_bases(
+            packed_ip,
+            hidden=hidden,
+            extra_bf16_cols=extra_cols,
+            extra_slice_cols=slice_cols,
+            extra_col_offset_i32=off,
+        )
+        assert torch.equal(v.view(torch.uint8), a_vals.view(torch.uint8))
+        assert torch.equal(sr, a_scales.view(1, rows, hidden // 32))
+        assert torch.equal(sm, expected_mma)
+        assert torch.equal(ba_slice.view(torch.uint16), expected_u16), f"mismatch for offset={bad_off}"
+
+    # Verify torch.compile(fullgraph=True) + CUDA graph capture/replay with in-place offset mutations
+    # across valid and OOB offsets (zero host sync, zero steady-state allocations).
+    def unpack_fn(buf, off_t):
+        (v, sr, sm), ba = unpack_mxfp8_to_encoded_bases(
+            buf,
+            hidden=hidden,
+            extra_bf16_cols=extra_cols,
+            extra_slice_cols=slice_cols,
+            extra_col_offset_i32=off_t,
+        )
+        return v, sr, sm, ba
+
+    compiled = torch.compile(unpack_fn, fullgraph=True)
+    off_buf = torch.tensor([0], dtype=torch.int32, device=dev)
+    stream = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(stream):
+        _ = compiled(packed_ip, off_buf)
+    stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(graph, stream=stream):
+                g_v, g_sr, g_sm, g_ba = compiled(packed_ip, off_buf)
+        stream.synchronize()
+
+        replay_cases = [
+            (0, extra[:, :slice_cols].view(torch.uint16)),
+            (slice_cols // 2, extra[:, slice_cols:extra_cols].view(torch.uint16)),
+            (partial_off_i32, expected_partial),
+            (-1, zero_slice),
+        ]
+        for off_val, expected_u16 in replay_cases:
+            off_buf.fill_(off_val)
+            g_ba.view(torch.uint8).fill_(0xA5)
+            torch.cuda.synchronize(dev)
+            mem_before = torch.cuda.memory_allocated(dev)
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            assert torch.cuda.memory_allocated(dev) == mem_before
+            assert torch.equal(g_v.view(torch.uint8), a_vals.view(torch.uint8))
+            assert torch.equal(g_sr, a_scales.view(1, rows, hidden // 32))
+            assert torch.equal(g_sm, expected_mma)
+            assert torch.equal(g_ba.view(torch.uint16), expected_u16), f"graph replay mismatch for offset={off_val}"
+    finally:
+        stream.synchronize()
+        graph.reset()
+
+
 def test_hc_gate_mxfp8_fail_closed_validation(monkeypatch):
     from hyperflare_recipes.components import hyperconnection_gate as hc_gate_mod
     from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate

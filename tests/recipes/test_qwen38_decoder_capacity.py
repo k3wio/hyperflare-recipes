@@ -688,3 +688,25 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
         )
         == "bf16"
     )
+
+
+def test_ba_col_offset_i32_host_validation():
+    from hyperflare_recipes.recipes.qwen38.decoder import _ba_col_offset_i32
+
+    assert _ba_col_offset_i32(0, 2, 96) == 0
+    assert _ba_col_offset_i32(1, 2, 96) == 24
+    assert _ba_col_offset_i32(0, 2, 64) == 0
+    assert _ba_col_offset_i32(1, 2, 64) == 16
+    assert _ba_col_offset_i32(3, 4, 64) == 24
+
+    for args in (
+        (-1, 2, 96),
+        (2, 2, 96),
+        (0, 2, 94),
+        (0, 3, 94),
+        (0, 0, 96),
+        (0, 2, 0),
+        (True, 2, 96),
+    ):
+        with pytest.raises(ValueError):
+            _ba_col_offset_i32(*args)

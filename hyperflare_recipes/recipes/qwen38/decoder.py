@@ -292,6 +292,33 @@ class _RowShardAttPack:
     ba_local_cols: int = 0
 
 
+def _ba_col_offset_i32(rank: int, world_size: int, ba_full_cols: int) -> int:
+    """Validate and return the int32 column offset for one rank's in_proj_ba slice."""
+    if (
+        type(rank) is not int
+        or type(world_size) is not int
+        or type(ba_full_cols) is not int
+        or world_size <= 0
+        or ba_full_cols <= 0
+        or ba_full_cols % world_size != 0
+    ):
+        raise ValueError(
+            f"invalid in_proj_ba shard geometry: rank={rank!r}, world_size={world_size!r}, ba_full_cols={ba_full_cols!r}"
+        )
+    ba_local = ba_full_cols // world_size
+    if ba_local % 2 != 0:
+        raise ValueError(
+            f"in_proj_ba local column width {ba_local} must be even (ba_full_cols={ba_full_cols}, world_size={world_size})"
+        )
+    ba_col_off_i32 = rank * (ba_local // 2)
+    if ba_col_off_i32 < 0 or ba_col_off_i32 + (ba_local // 2) > ba_full_cols // 2:
+        raise ValueError(
+            f"in_proj_ba shard column offset {ba_col_off_i32 * 2} BF16 cols "
+            f"with slice {ba_local} exceeds ba_full_cols={ba_full_cols}"
+        )
+    return ba_col_off_i32
+
+
 def _layer_att_pack_mode(
     attention_weights: dict[str, object],
     *,
@@ -733,9 +760,9 @@ class PreparedDecoder:
                             and PreparedGatherShards.fits(runtime, cand_mxfp8_ba_sh, cand_mxfp8_ba_full)
                         ):
                             att_mxfp8_ba_buffers = (cand_mxfp8_ba_sh, cand_mxfp8_ba_full)
-                            ba_local = ba_full_cols // shard.world_size
+                            ba_col_off_i32 = _ba_col_offset_i32(shard.rank, shard.world_size, ba_full_cols)
                             self.ba_col_offset_i32 = persistent_copy(
-                                torch.tensor([shard.rank * (ba_local // 2)], dtype=torch.int32, device=dev)
+                                torch.tensor([ba_col_off_i32], dtype=torch.int32, device=dev)
                             )
                             record_numeric_tensor(self.ba_col_offset_i32)
                         if any(
