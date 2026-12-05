@@ -464,7 +464,6 @@ def test_hc_gate_mxfp8_packed_bit_exact_and_fullgraph_compile(
             emit_mxfp8=True,
             mxfp8_pack_bf16_cols=pack_cols,
             emit_bf16_with_mxfp8=emit_bf16,
-            zero_mxfp8_tail=not emit_bf16,
         )
         gate_triton_bf16 = PreparedHyperconnectionGate(
             src,
@@ -478,7 +477,6 @@ def test_hc_gate_mxfp8_packed_bit_exact_and_fullgraph_compile(
             emit_mxfp8=True,
             mxfp8_pack_bf16_cols=pack_cols,
             emit_bf16_with_mxfp8=True,
-            zero_mxfp8_tail=True,
         )
         gate_bf16.functional(session=session)
         gate_pack.functional(session=session)
@@ -523,13 +521,13 @@ def test_hc_gate_mxfp8_packed_bit_exact_and_fullgraph_compile(
         assert torch.equal(sc_rows, expected_mxfp8.scale_rows.view(torch.uint8))
         assert torch.equal(sc_mma, expected_mma)
 
-    if pack_cols * 2 > hidden + hidden // 32:
+    if not emit_bf16 and pack_cols * 2 > hidden + hidden // 32:
         # Poison a matching-size cached allocation so deterministic alignment-tail zeroing is
-        # verified against dirty memory (for both EMIT_BF16=False and default ZERO_TAIL=True).
+        # verified against dirty memory (emit_bf16_with_mxfp8=False enables ZERO_TAIL=True;
+        # emit_bf16_with_mxfp8=True delegates tail zeroing to write_extra_into_packed_mxfp8).
         poison = torch.full((rows, pack_cols * 2), 0xA5, dtype=torch.uint8, device=dev)
         del poison
-        tail_gate = gate_triton_bf16 if emit_bf16 else gate_pack
-        _, raw_packed = tail_gate.call_mxfp8_packed(src, norm, pack_bf16_cols=pack_cols)
+        _, raw_packed = gate_pack.call_mxfp8_packed(src, norm, pack_bf16_cols=pack_cols)
         tail_start = hidden + hidden // 32
         assert torch.equal(
             raw_packed.view(torch.uint8)[:, tail_start:],

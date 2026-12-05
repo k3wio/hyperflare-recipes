@@ -588,7 +588,6 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
 def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
     from types import SimpleNamespace
     from hyperflare_recipes.components.parallel import TensorParallelShard
-    from hyperflare_recipes.recipes.qwen38.decoder import _layer_att_pack_mode
     from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
     from hyperflare_recipes.recipes.qwen38.moe import PreparedQwenMoe, QwenMoeWeights, SharedExpertWeights
     from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
@@ -665,29 +664,6 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
     assert "in_proj_ba_replicated" not in make_gdn_loader(ba_fmt="mxfp8").load_gdn_projections(prefix)
     assert "in_proj_ba_replicated" not in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=False)
     assert "in_proj_ba_replicated" in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=True)
-
-    # _layer_att_pack_mode falls back to "bf16" if in_proj_ba_replicated is not BF16.
-    from b12x.gemm.blockscaled import MXFP8LinearWeight
-
-    fake_qkvz = object.__new__(MXFP8LinearWeight)
-    non_bf16_ba = {
-        "in_proj_qkvz": fake_qkvz,
-        "in_proj_ba": torch.zeros((48, 2560), dtype=torch.bfloat16),
-        "in_proj_ba_replicated": torch.zeros((96, 2560), dtype=torch.float16),
-    }
-    assert (
-        _layer_att_pack_mode(
-            non_bf16_ba,
-            is_qsa=False,
-            att_input_encoded=object(),
-            att_mxfp8_buffers=(object(), object()),
-            att_mxfp8_ba_buffers=(object(), object()),
-            world_size=2,
-            hidden_size=2560,
-            ba_full_cols=96,
-        )
-        == "bf16"
-    )
 
 
 def test_ba_col_offset_i32_host_validation():

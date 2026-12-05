@@ -289,8 +289,7 @@ def _is_sm120(device: torch.device) -> bool:
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False, emit_mxfp8: bool = False,
-                 mxfp8_pack_bf16_cols: int = 0, emit_bf16_with_mxfp8: bool = True,
-                 zero_mxfp8_tail: bool = True):
+                 mxfp8_pack_bf16_cols: int = 0, emit_bf16_with_mxfp8: bool = False):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
@@ -299,7 +298,6 @@ class PreparedHyperconnectionGate:
         self.emit_mxfp8 = bool(emit_mxfp8)
         self._mxfp8_pack_bf16_cols = int(mxfp8_pack_bf16_cols)
         self._emit_bf16_with_mxfp8 = bool(emit_bf16_with_mxfp8)
-        self._zero_mxfp8_tail = bool(zero_mxfp8_tail)
         if self.emit_mxfp8 and (hidden <= 0 or hidden % 32 != 0):
             raise ValueError("MXFP8 hyperconnection gate emission requires positive hidden % 32 == 0")
         self.weight, self.output, self.workspace = weight, output, workspace
@@ -356,7 +354,7 @@ class PreparedHyperconnectionGate:
                 EVICT_NORM=(rows >= 4096),
                 EMIT_BF16=self._emit_bf16_with_mxfp8,
                 PACK_STRIDE_B=self._mxfp8_pack_bf16_cols * 2,
-                ZERO_TAIL=self._zero_mxfp8_tail,
+                ZERO_TAIL=not self._emit_bf16_with_mxfp8,
                 num_warps=_BPTR_4ACC_CONFIG.num_warps,
                 num_stages=_BPTR_4ACC_CONFIG.num_stages,
             )
@@ -494,7 +492,7 @@ class PreparedHyperconnectionGate:
             EVICT_NORM=(rows >= 4096),
             EMIT_BF16=self._emit_bf16_with_mxfp8,
             PACK_STRIDE_B=pack_bf16_cols * 2,
-            ZERO_TAIL=self._zero_mxfp8_tail,
+            ZERO_TAIL=not self._emit_bf16_with_mxfp8,
         )
         return (output if self._emit_bf16_with_mxfp8 else None), packed
 

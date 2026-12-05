@@ -423,11 +423,13 @@ class PreparedAttention:
         from b12x.gemm.blockscaled import MXFP8LinearWeight
 
         self._input_encoded_keys: frozenset[str] = frozenset()
-        if input_encoded is not None and not sm103.is_sm103(source.device):
-            input_weights = {"qkv_proj": qkv_weight, "indexer.index_qk_proj": index_weight}
-            self._input_encoded_keys = frozenset(
-                key for key, weight in input_weights.items() if isinstance(weight, MXFP8LinearWeight)
-            )
+        if (
+            input_encoded is not None
+            and not sm103.is_sm103(source.device)
+            and isinstance(qkv_weight, MXFP8LinearWeight)
+            and isinstance(index_weight, MXFP8LinearWeight)
+        ):
+            self._input_encoded_keys = frozenset(("qkv_proj", "indexer.index_qk_proj"))
         self.accepts_input_encoded = bool(self._input_encoded_keys)
         self.all_inputs_encoded = len(self._input_encoded_keys) == 2
 

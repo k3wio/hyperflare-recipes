@@ -1439,7 +1439,7 @@ def test_gdn_replicated_in_proj_ba_shard_unpack_cuda_parity(tokens):
                 la, projs_packed, source, scratch, state, meta,
                 mode="prefill", session=session, name=f"gdn_ba_packed_r{r}:{tokens}",
                 workspace=arena, projection_workspace=arena,
-                input_encoded=input_encoded, ba_shard_tokens=shard_tokens,
+                input_encoded=input_encoded, ba_shard_tokens=shard_tokens, ba_shard_cols=ba_full,
             )
             gr = PreparedGDN(
                 la, projs_ref, source, scratch, state, meta,
@@ -1453,6 +1453,51 @@ def test_gdn_replicated_in_proj_ba_shard_unpack_cuda_parity(tokens):
             gr.functional(session=session)
             gdn_packed.append(gp)
             gdn_ref.append(gr)
+        fallback_gdns = []
+        if tokens == 130:
+            # Verify all-or-nothing input_encoded fallback: non-BF16, wrong-width, or missing
+            # in_proj_ba_replicated must keep in_proj_qkvz unencoded (retaining its own quantizer_plan)
+            # and skip creating ba_shard_projection so BF16 fallback runs cleanly.
+            fallback_specs = (
+                (
+                    "fp16_rep",
+                    {
+                        "in_proj_qkvz": qkvz_by_rank[0],
+                        "in_proj_ba": w_ba_by_rank[0],
+                        "in_proj_ba_replicated": w_ba_replicated.half(),
+                        "out_proj": out_by_rank[0],
+                    },
+                ),
+                (
+                    "wrong_cols_rep",
+                    {
+                        "in_proj_qkvz": qkvz_by_rank[0],
+                        "in_proj_ba": w_ba_by_rank[0],
+                        "in_proj_ba_replicated": w_ba_by_rank[0],
+                        "out_proj": out_by_rank[0],
+                    },
+                ),
+                (
+                    "missing_rep",
+                    {
+                        "in_proj_qkvz": qkvz_by_rank[0],
+                        "in_proj_ba": w_ba_by_rank[0],
+                        "out_proj": out_by_rank[0],
+                    },
+                ),
+            )
+            for tag, fb_projs in fallback_specs:
+                fb = PreparedGDN(
+                    la, fb_projs, source, scratch, state, meta,
+                    mode="prefill", session=session, name=f"gdn_ba_fb_{tag}:{tokens}",
+                    workspace=arena, projection_workspace=arena,
+                    input_encoded=input_encoded, ba_shard_tokens=shard_tokens, ba_shard_cols=ba_full,
+                )
+                assert fb.accepts_input_encoded is False, f"{tag}: unexpected accepts_input_encoded"
+                assert fb.all_inputs_encoded is False, f"{tag}: unexpected all_inputs_encoded"
+                assert fb.ba_shard_projection is None, f"{tag}: unexpected ba_shard_projection"
+                fb.functional(session=session)
+                fallback_gdns.append((tag, fb))
         arena.finalize()
         arena.freeze()
         arena.release_preparation()
@@ -1541,6 +1586,12 @@ def test_gdn_replicated_in_proj_ba_shard_unpack_cuda_parity(tokens):
             assert not torch.equal(
                 unpacked_ba_by_rank[0].view(torch.uint16), unpacked_ba_by_rank[1].view(torch.uint16)
             ), "rank 0 and rank 1 unpacked identical in_proj_ba slices"
+            if fallback_gdns and step == 0:
+                ref_qkvz0, ref_ba0 = gdn_ref[0].project_input_runtime(x)[4:]
+                for tag, fb in fallback_gdns:
+                    fb_qkvz, fb_ba = fb.project_input_runtime(x)[4:]
+                    assert torch.equal(fb_qkvz, ref_qkvz0), f"{tag}: fallback in_proj_qkvz mismatch"
+                    assert torch.equal(fb_ba, ref_ba0), f"{tag}: fallback in_proj_ba mismatch"
 
 
 @pytest.mark.parametrize("tokens", [130, 2048])

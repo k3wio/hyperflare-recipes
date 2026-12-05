@@ -155,8 +155,7 @@ class PreparedHyperconnection:
         allow_triton_gate: bool = False,
         emit_mxfp8: bool = False,
         mxfp8_pack_bf16_cols: int = 0,
-        emit_bf16_with_mxfp8: bool = True,
-        zero_mxfp8_tail: bool = True,
+        emit_bf16_with_mxfp8: bool = False,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -226,7 +225,7 @@ class PreparedHyperconnection:
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
                 session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=self.emit_mxfp8, mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
-                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8, zero_mxfp8_tail=zero_mxfp8_tail)
+                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,

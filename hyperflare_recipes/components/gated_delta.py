@@ -242,6 +242,7 @@ class PreparedGDN:
         gdn_buffers=None,
         input_encoded=None,
         ba_shard_tokens: int | None = None,
+        ba_shard_cols: int | None = None,
     ) -> None:
         _validate_geometry(module)
         self.key_heads, self.value_heads = module.num_k_heads, module.num_v_heads
@@ -341,8 +342,7 @@ class PreparedGDN:
                     {"in_proj_qkvz", "in_proj_ba"} if self.fused_qkvz else
                     {"in_proj_qkv", "in_proj_z", "in_proj_ba"})
         expected.add("out_proj")
-        provided_keys = set(projections)
-        if not expected.issubset(provided_keys) or not provided_keys.issubset(expected | {"in_proj_ba_replicated"}):
+        if set(projections) - {"in_proj_ba_replicated"} != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
 
         from b12x.gemm.blockscaled import MXFP8LinearWeight
@@ -359,16 +359,57 @@ class PreparedGDN:
         self.ba_shard_projection = None
 
         if prepare_projections:
-            input_keys = (
-                ("in_proj_qkvzba",) if self.fused_qkvzba
-                else (("in_proj_qkvz",) if self.fused_qkvz else ("in_proj_qkv", "in_proj_z")) + ("in_proj_ba",)
-            )
-            if input_encoded is not None and not sm103.is_sm103(self.device):
-                self._input_encoded_keys = frozenset(
-                    key for key in input_keys if isinstance(projections[key], MXFP8LinearWeight)
+            if ba_shard_tokens is not None and (
+                type(ba_shard_tokens) is not int or not 0 < ba_shard_tokens <= self.tokens
+            ):
+                raise ValueError(
+                    f"ba_shard_tokens must be an integer in (0, {self.tokens}], got {ba_shard_tokens!r}"
                 )
-                self.accepts_input_encoded = bool(self._input_encoded_keys)
-                self.all_inputs_encoded = len(self._input_encoded_keys) == len(input_keys)
+            if ba_shard_cols is not None and (
+                type(ba_shard_cols) is not int
+                or ba_shard_cols < self.ba_dim
+                or ba_shard_cols % self.ba_dim != 0
+            ):
+                raise ValueError(
+                    f"ba_shard_cols must be a positive multiple of {self.ba_dim}, got {ba_shard_cols!r}"
+                )
+            main_keys = (
+                ("in_proj_qkvzba",) if self.fused_qkvzba
+                else (("in_proj_qkvz",) if self.fused_qkvz else ("in_proj_qkv", "in_proj_z"))
+            )
+            can_encode_main = (
+                input_encoded is not None
+                and not sm103.is_sm103(self.device)
+                and all(isinstance(projections[key], MXFP8LinearWeight) for key in main_keys)
+            )
+            ba_is_mxfp8 = self.fused_qkvzba or isinstance(projections["in_proj_ba"], MXFP8LinearWeight)
+            ba_replicated = projections.get("in_proj_ba_replicated")
+            can_ba_shard = (
+                can_encode_main
+                and not ba_is_mxfp8
+                and ba_shard_tokens is not None
+                and isinstance(projections.get("in_proj_ba"), torch.Tensor)
+                and projections["in_proj_ba"].dtype == source.dtype
+                and isinstance(ba_replicated, torch.Tensor)
+                and ba_replicated.ndim == 2
+                and (
+                    ba_replicated.shape[0] == ba_shard_cols
+                    if ba_shard_cols is not None
+                    else (ba_replicated.shape[0] >= self.ba_dim and ba_replicated.shape[0] % self.ba_dim == 0)
+                )
+                and ba_replicated.shape[1] == source.shape[1]
+                and ba_replicated.dtype == source.dtype
+                and ba_replicated.device == source.device
+            )
+            if can_encode_main and ba_is_mxfp8:
+                self._input_encoded_keys = frozenset(
+                    main_keys if self.fused_qkvzba else (*main_keys, "in_proj_ba")
+                )
+                self.accepts_input_encoded = True
+                self.all_inputs_encoded = True
+            elif can_ba_shard:
+                self._input_encoded_keys = frozenset(main_keys)
+                self.accepts_input_encoded = True
 
         def projection(key, inputs, output):
             weight = projections[key]
@@ -399,25 +440,7 @@ class PreparedGDN:
                 inputs = (*inputs, ("in_proj_ba", scratch.projected_ba))
             self.projections = {key: projection(key, source, output) for key, output in inputs}
             self.projections["out_proj"] = projection("out_proj", scratch.gated, scratch.output)
-            ba_replicated = projections.get("in_proj_ba_replicated")
-            if ba_shard_tokens is not None and (
-                type(ba_shard_tokens) is not int or not 0 < ba_shard_tokens <= self.tokens
-            ):
-                raise ValueError(
-                    f"ba_shard_tokens must be an integer in (0, {self.tokens}], got {ba_shard_tokens!r}"
-                )
-            if (
-                ba_shard_tokens is not None
-                and not self.fused_qkvzba
-                and isinstance(projections.get("in_proj_ba"), torch.Tensor)
-                and isinstance(ba_replicated, torch.Tensor)
-                and ba_replicated.ndim == 2
-                and ba_replicated.shape[0] >= self.ba_dim
-                and ba_replicated.shape[0] % self.ba_dim == 0
-                and ba_replicated.shape[1] == source.shape[1]
-                and ba_replicated.dtype == source.dtype
-                and ba_replicated.device == source.device
-            ):
+            if can_ba_shard:
                 ba_shard_out = torch.zeros(
                     (ba_shard_tokens, ba_replicated.shape[0]),
                     dtype=source.dtype,

@@ -319,52 +319,6 @@ def _ba_col_offset_i32(rank: int, world_size: int, ba_full_cols: int) -> int:
     return ba_col_off_i32
 
 
-def _layer_att_pack_mode(
-    attention_weights: dict[str, object],
-    *,
-    is_qsa: bool,
-    att_input_encoded,
-    att_mxfp8_buffers,
-    att_mxfp8_ba_buffers,
-    world_size: int,
-    hidden_size: int,
-    ba_full_cols: int,
-) -> str:
-    if att_input_encoded is None or att_mxfp8_buffers is None:
-        return "bf16"
-    from b12x.gemm.blockscaled import MXFP8LinearWeight
-
-    if is_qsa:
-        if (
-            isinstance(attention_weights.get("qkv_proj"), MXFP8LinearWeight)
-            and isinstance(attention_weights.get("indexer.index_qk_proj"), MXFP8LinearWeight)
-        ):
-            return "mxfp8"
-        return "bf16"
-    if "in_proj_qkvzba" in attention_weights:
-        return "mxfp8" if isinstance(attention_weights["in_proj_qkvzba"], MXFP8LinearWeight) else "bf16"
-    main_keys = ("in_proj_qkvz",) if "in_proj_qkvz" in attention_weights else ("in_proj_qkv", "in_proj_z")
-    if not all(isinstance(attention_weights.get(key), MXFP8LinearWeight) for key in main_keys):
-        return "bf16"
-    if isinstance(attention_weights.get("in_proj_ba"), MXFP8LinearWeight):
-        return "mxfp8"
-    ba_local_weight = attention_weights.get("in_proj_ba")
-    ba_replicated = attention_weights.get("in_proj_ba_replicated")
-    if (
-        att_mxfp8_ba_buffers is not None
-        and isinstance(ba_local_weight, torch.Tensor)
-        and ba_local_weight.dtype == torch.bfloat16
-        and isinstance(ba_replicated, torch.Tensor)
-        and ba_replicated.dtype == torch.bfloat16
-        and ba_replicated.ndim == 2
-        and ba_replicated.shape == (ba_full_cols, hidden_size)
-        and ba_full_cols % world_size == 0
-        and (ba_full_cols // world_size) % 2 == 0
-    ):
-        return "mxfp8_ba"
-    return "bf16"
-
-
 def _hc_plans(hc) -> tuple:
     return _non_none(*hc.plans.values(), hc.down.plan, getattr(hc.gate, "plan", None))
 
@@ -393,30 +347,28 @@ def _moe_shard_plans(moe) -> tuple:
     )
 
 
-def _moe_compute_plans(moe) -> tuple:
+def _shared_expert_plans(shared, *, include_gate: bool = False) -> tuple:
+    if shared is None:
+        return ()
     return _non_none(
-        moe.experts.plan,
-        getattr(moe.experts, "scale_plan", None),
-        moe.shared.up_projection.plan,
-        getattr(moe.shared.up_projection, "quantizer_plan", None),
-        moe.shared.activation_plan,
-        moe.shared.down_projection.plan,
-        getattr(moe.shared.down_projection, "quantizer_plan", None),
+        shared.up_projection.plan,
+        getattr(shared.up_projection, "quantizer_plan", None),
+        shared.activation_plan,
+        shared.down_projection.plan,
+        getattr(shared.down_projection, "quantizer_plan", None),
+        shared.gate_projection.plan if include_gate else None,
+    )
+
+
+def _moe_compute_plans(moe) -> tuple:
+    return (
+        _non_none(moe.experts.plan, getattr(moe.experts, "scale_plan", None))
+        + _shared_expert_plans(moe.shared)
     )
 
 
 def _local_shared_plans(moe) -> tuple:
-    local_shared = getattr(moe, "local_shared", None)
-    if local_shared is None:
-        return ()
-    return _non_none(
-        local_shared.up_projection.plan,
-        getattr(local_shared.up_projection, "quantizer_plan", None),
-        local_shared.activation_plan,
-        local_shared.down_projection.plan,
-        getattr(local_shared.down_projection, "quantizer_plan", None),
-        local_shared.gate_projection.plan,
-    )
+    return _shared_expert_plans(getattr(moe, "local_shared", None), include_gate=True)
 
 
 def _moe_plans(moe) -> tuple:
@@ -856,26 +808,11 @@ class PreparedDecoder:
             is_single_row_tail = self.last_layer_single_row_tail and index == last_index
             layer_sharded = self.row_shard_dma and index >= 1
             hc_scratch = shard_scratch if layer_sharded else layer_scratch
-            att_pack_mode = (
-                _layer_att_pack_mode(
-                    layer_weights.attention,
-                    is_qsa=is_qsa,
-                    att_input_encoded=att_input_encoded,
-                    att_mxfp8_buffers=att_mxfp8_buffers,
-                    att_mxfp8_ba_buffers=att_mxfp8_ba_buffers,
-                    world_size=self.world_size,
-                    hidden_size=g.hidden_size,
-                    ba_full_cols=ba_full_cols,
-                )
-                if layer_sharded
-                else "bf16"
+            layer_input_encoded = att_input_encoded if layer_sharded else None
+            ba_shard_tokens = (
+                self.shard_tokens if (layer_sharded and att_mxfp8_ba_buffers is not None) else None
             )
-            att_pack_cols = (
-                mxfp8_ba_pack_cols if att_pack_mode == "mxfp8_ba"
-                else mxfp8_pack_cols if att_pack_mode == "mxfp8"
-                else 0
-            )
-            layer_input_encoded = att_input_encoded if att_pack_mode != "bf16" else None
+            ba_shard_cols = ba_full_cols if ba_shard_tokens is not None else None
             if is_cache_only:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -899,19 +836,22 @@ class PreparedDecoder:
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
                     partitions=getattr(state, "gdn_partitions", None),
                     input_encoded=layer_input_encoded,
-                    ba_shard_tokens=self.shard_tokens if att_pack_mode == "mxfp8_ba" else None)
-            if att_pack_mode == "mxfp8" and not attention.all_inputs_encoded:
-                raise RuntimeError(f"{prefix}: expected all attention input projections to accept preencoded MXFP8")
-            if att_pack_mode == "mxfp8_ba" and not (
-                attention.accepts_input_encoded and attention.ba_shard_projection is not None
-            ):
-                raise RuntimeError(f"{prefix}: expected hybrid GDN preencoded MXFP8 and replicated B/A shard projection")
+                    ba_shard_tokens=ba_shard_tokens,
+                    ba_shard_cols=ba_shard_cols)
+            if attention.all_inputs_encoded:
+                att_pack_mode = "mxfp8"
+                att_pack_cols = mxfp8_pack_cols
+            elif attention.accepts_input_encoded and getattr(attention, "ba_shard_projection", None) is not None:
+                att_pack_mode = "mxfp8_ba"
+                att_pack_cols = mxfp8_ba_pack_cols
+            else:
+                att_pack_mode = "bf16"
+                att_pack_cols = 0
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, hc_scratch.hyperconnection,
                 priming_state=hc_scratch.residual, session=session, name=f"{prefix}.attn_hc",
                 runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=(att_pack_mode != "bf16"), mxfp8_pack_bf16_cols=att_pack_cols,
-                emit_bf16_with_mxfp8=(att_pack_mode == "mxfp8_ba"),
-                zero_mxfp8_tail=(att_pack_mode != "mxfp8_ba"))
+                emit_bf16_with_mxfp8=(att_pack_mode == "mxfp8_ba"))
             if att_pack_mode != "bf16" and att_pack_mode not in warmed_mxfp8_pack_modes:
                 from hyperflare_recipes.components.row_shard_pack import warmup_mxfp8_pack
 
