@@ -1999,8 +1999,13 @@ class PreparedTieredRoutedExperts:
         a_scales: Any = None,
         reserve_sms: int = 0,
         spec_width: int | None = None,
+        w4a16_small_m_occupancy: int | None = None,
     ) -> PreparedTieredRoutedExperts:
         """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
+        if w4a16_small_m_occupancy is not None and (
+            type(w4a16_small_m_occupancy) is not int or w4a16_small_m_occupancy not in (1, 2)
+        ):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
         runtime = experts.runtime
         if runtime is None or experts.layer < 0:
             raise RuntimeError(
@@ -2029,6 +2034,7 @@ class PreparedTieredRoutedExperts:
             a4_prefill=a4_prefill,
             reserve_sms=reserve_sms,
             spec_width=effective_width,
+            w4a16_small_m_occupancy=w4a16_small_m_occupancy,
         )
 
     def __init__(
@@ -2047,7 +2053,12 @@ class PreparedTieredRoutedExperts:
         a4_prefill: bool = False,
         reserve_sms: int = 0,
         spec_width: int = 1,
+        w4a16_small_m_occupancy: int | None = None,
     ) -> None:
+        if w4a16_small_m_occupancy is not None and (
+            type(w4a16_small_m_occupancy) is not int or w4a16_small_m_occupancy not in (1, 2)
+        ):
+            raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
@@ -2122,6 +2133,7 @@ class PreparedTieredRoutedExperts:
             router_plan=None,  # ids/weights are rewritten by tiered_moe_demand_and_remap before b12x runs
             a4_prefill=a4_prefill,
             reserve_sms=reserve_sms,
+            w4a16_small_m_occupancy=w4a16_small_m_occupancy,
         )
         self.plan = self.staged.plan
 
