@@ -193,9 +193,14 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     conc_defer = bool(getattr(moe.concurrent_shared, "defer_launch", False)) if has_concurrent else False
     reduces_into = bool(getattr(exp, "reduces_into_shared", False))
     packed_router_gate = bool(getattr(moe, "_packed_router_gate", False))
+    top_k = getattr(moe, "top_k", None)
+    trained_top_k = getattr(moe, "trained_top_k", top_k)
+    topk_norm = getattr(moe, "topk_norm", None)
+    active_override = (top_k, topk_norm) if (top_k is not None and top_k != trained_top_k) else None
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl)
+        base = ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl)
+        return base if active_override is None else (*base, active_override)
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
     return (
         "tiered",
@@ -1197,7 +1202,7 @@ def _build_body_stages(
     record_layout = decoder.record_layout if has_gdn_records else None
     record_layers = () if record_layout is None else tuple(record_layout[0])
     rec_slice_specs = _gdn_record_slice_specs(record_layout, device) if record_layout is not None else ()
-    pred_specs = _pred_specs(tokens, g.hidden_size, g.num_experts_per_tok, device)
+    pred_specs = _pred_specs(tokens, g.hidden_size, getattr(decoder, "moe_active_experts", g.num_experts_per_tok), device)
 
     stages = []
 
@@ -1429,7 +1434,7 @@ def build_decoder_stages(decoder, *, pre_begin=None, absorption=None, variant: s
     )
 
     carry_specs = _carry_specs(prev_kind, tokens, g.hidden_size, g.residual_width, device)
-    pred_specs = _pred_specs(tokens, g.hidden_size, g.num_experts_per_tok, device)
+    pred_specs = _pred_specs(tokens, g.hidden_size, getattr(decoder, "moe_active_experts", g.num_experts_per_tok), device)
     tail_reads = ("gdn_shared", "gdn_only", "qsa", "tail_meta", "carry") + (("pred",) if prev_pred else ())
     tail_args = gdn_shared_specs + gdn_only_specs + qsa_specs + tail_meta_specs + carry_specs + (
         pred_specs if prev_pred else ()
@@ -1549,7 +1554,7 @@ def build_speculative_stages(spec_round, *, variant: str = "shared"):
     )
 
     carry_specs = _carry_specs(prev_kind, tokens, g.hidden_size, g.residual_width, device)
-    pred_specs = _pred_specs(tokens, g.hidden_size, g.num_experts_per_tok, device)
+    pred_specs = _pred_specs(tokens, g.hidden_size, getattr(decoder, "moe_active_experts", g.num_experts_per_tok), device)
     tail_reads = (
         ("gdn_shared", "gdn_only", "qsa", "spec_tokens", "tail_meta", "spec_tail", "carry")
         + (("gdn_records",) if has_gdn_records else ())

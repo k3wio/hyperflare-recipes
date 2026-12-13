@@ -81,7 +81,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
-from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
+from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE, resolve_moe_active_experts
 from .attention import QSAState, RotaryTables
 from .decoder import (
     _PIPELINED_PREFILL_MIN_TOKENS,
@@ -164,6 +164,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.target_head_quantization
 
     @property
+    def moe_active_experts(self) -> int | None:
+        return self.parameters.moe_active_experts
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -213,6 +217,14 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if self.target_head_quantization not in (None, "mxfp8"):
             raise ValueError("target head quantization must be mxfp8")
+        resolve_moe_active_experts(
+            self.moe_active_experts,
+            self.parameters.moe_topk_norm,
+            num_experts=self.geometry.num_experts,
+            trained_top_k=self.geometry.num_experts_per_tok,
+            tiered_offload=self.tiered_moe_offload.uses_shared_extents,
+            require_active_for_norm=True,
+        )
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
@@ -384,6 +396,77 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
+def _moe_override_fields(config: PreparationConfig, geometry=None) -> dict[str, int | str | None]:
+    g = config.geometry if geometry is None else geometry
+    active = config.parameters.effective_moe_active_experts(g)
+    if active == g.num_experts_per_tok:
+        return {}
+    return {
+        "moe_active_experts": active,
+        "moe_topk_norm": config.parameters.effective_moe_topk_norm(g),
+    }
+
+
+def _base_memory_report(
+    config: PreparationConfig,
+    geometry,
+    *,
+    weights_bytes: int,
+    ngram_request_bytes: int,
+    hybrid_state_bytes: int,
+    state_rows: int,
+    preparation_state_bytes: int,
+    preparation_state_rows: int,
+    pages: int,
+    page_bytes: int,
+    free_device_bytes: int,
+    total_device_bytes: int,
+    allocated_bytes: int,
+    reserved_bytes: int,
+    completion_output_bytes: int,
+    operator_scratch_bytes: int,
+    graphs: int,
+    tuning,
+    compiled_decoder: bool,
+    rank: int,
+    world_size: int,
+) -> dict:
+    return {
+        "weights_bytes": weights_bytes,
+        "ngram_request_bytes": ngram_request_bytes,
+        "hybrid_state_bytes": hybrid_state_bytes,
+        "state_rows": state_rows,
+        "preparation_state_bytes": preparation_state_bytes,
+        "preparation_state_rows": preparation_state_rows,
+        "pages": pages,
+        "page_bytes": page_bytes,
+        "kv_bytes": pages * page_bytes,
+        "cached_token_capacity": pages * 64,
+        "headroom_bytes": config.headroom_bytes,
+        "page_tokens": 64,
+        "free_device_bytes": free_device_bytes,
+        "total_device_bytes": total_device_bytes,
+        "allocated_bytes": allocated_bytes,
+        "reserved_bytes": reserved_bytes,
+        "completion_output_bytes": completion_output_bytes,
+        "operator_scratch_bytes": operator_scratch_bytes,
+        "graphs": graphs,
+        "tuning": tuning,
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "prefill_capacities": config.prefill_capacities,
+        "mixed_shapes": config.mixed_shapes,
+        "mixed_prefill": config.mixed_prefill,
+        "compiled_decoder": compiled_decoder,
+        "rank": rank,
+        "world_size": world_size,
+        "shard_hyperconnections": config.shard_hyperconnections,
+        "force_moe_decode_a16": config.force_moe_decode_a16,
+        "expert_scale_compression": config.expert_scale_compression,
+        "target_head_quantization": config.target_head_quantization,
+        **_moe_override_fields(config, geometry),
+    }
+
+
 def _identity(manifest, world_size=1, *, config=None, draft_config=None, steering_sha256: str | None = None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
@@ -403,7 +486,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             shard_hyperconnections=config.shard_hyperconnections,
             **({"language_model_only": True} if config.image_concurrency == 0 else {}),
             **({} if config.target_head_quantization is None else {
-                "target_head_quantization": config.target_head_quantization}))
+                "target_head_quantization": config.target_head_quantization}),
+            **_moe_override_fields(config, getattr(manifest, "geometry", config.geometry)))
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
@@ -748,6 +832,20 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         raise ValueError("tensor parallel preparation requires an established control group")
     device = torch.device("cuda", config.device if config.devices is None else config.devices[rank])
     torch.cuda.set_device(device)
+    device_caps = (
+        (torch.cuda.get_device_capability(device),)
+        if device.type == "cuda"
+        else ()
+    )
+    resolve_moe_active_experts(
+        config.moe_active_experts,
+        config.parameters.moe_topk_norm,
+        num_experts=config.geometry.num_experts,
+        trained_top_k=config.geometry.num_experts_per_tok,
+        device_capabilities=device_caps,
+        tiered_offload=config.tiered_moe_offload.uses_shared_extents,
+        require_active_for_norm=True,
+    )
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
     if config.draft_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
@@ -755,6 +853,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
+    resolve_moe_active_experts(
+        config.moe_active_experts,
+        config.parameters.moe_topk_norm,
+        num_experts=g.num_experts,
+        trained_top_k=g.num_experts_per_tok,
+        device_capabilities=device_caps,
+        tiered_offload=config.tiered_moe_offload.uses_shared_extents,
+        require_active_for_norm=True,
+    )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from ignition.preparation import core_snapshot
 
@@ -937,7 +1044,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                       if config.expert_scale_compression is not None else {}),
                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                    **({} if config.target_head_quantization is None else {
-                       "target_head_quantization": config.target_head_quantization})},
+                       "target_head_quantization": config.target_head_quantization}),
+                   **_moe_override_fields(config, g)},
         forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -970,12 +1078,15 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 device, context=config.context, tokens=config.token_capacity, capacity=slots,
                 steering=has_steering, vision=has_vision,
             )
+            moe_override = _moe_override_fields(config, g)
             scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
                 geometry=g,
                 pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers),
-                pack_router_and_gate=any(layer.moe.router_and_gate is not None for layer in weights.layers))
+                pack_router_and_gate=any(layer.moe.router_and_gate is not None for layer in weights.layers),
+                moe_active_experts=config.parameters.effective_moe_active_experts(g),
+                moe_topk_norm=config.parameters.effective_moe_topk_norm(g))
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
@@ -1042,7 +1153,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     frame=frame, sequence=sequence, context=config.context,
                     prefill_capacity=config.token_capacity, max_cache_pages=planned_pages,
                     sampling_workspace=sampling_workspace,
-                    verification_width=max(config.speculative_widths), **collectives)
+                    verification_width=max(config.speculative_widths), **moe_override, **collectives)
                 buffers.update(speculation.buffers())
         scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group, ipc=ipc,
             runtime=collective, coordinator=coordinator)
@@ -1137,7 +1248,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
                                 sample=sample,
                                 lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
-                                **decoder_collectives)
+                                **moe_override, **decoder_collectives)
                             # Retain speculative prefill absorption on non-terminal chunks so
                             # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
                             # at any dynamically selected prefix checkpoint cut.
@@ -1188,7 +1299,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                     weights=weights, pool=state, requests=requests, inputs=inputs, scratch=scratch,
                     workspaces=workspaces, rotary=rotary, cache=cache, table=table, session=session,
                     completion=completion, frame=frame, sequence=sequence, max_cache_pages=planned_pages,
-                    collectives=collectives, result_runtime=result_collective, sampling_workspace=sampling_workspace)
+                    collectives=collectives, result_runtime=result_collective, sampling_workspace=sampling_workspace,
+                    moe_active_experts=moe_override.get("moe_active_experts"),
+                    moe_topk_norm=moe_override.get("moe_topk_norm"))
                 for enabled, batch, width, prefill in config.mixed_shapes:
                     name = f"mixed{batch}x{width}p{prefill}" + ("" if enabled else "-no-mtp")
                     operation = PreparedMixedRound(mixed_owner, batch, width, prefill, name,
@@ -1303,23 +1416,29 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         )
         session.freeze()
         free, total = device_memory_info(device)
-        memory = {"weights_bytes": weights.allocated_bytes, "ngram_request_bytes": table.mailbox.host_view.nbytes,
-            "hybrid_state_bytes": state.backing.nbytes, "state_rows": state_rows,
-            "preparation_state_bytes": state.backed_slots * layout.row_bytes,
-            "preparation_state_rows": state.backed_slots,
-            "pages": page_capacity, "page_bytes": page_bytes, "kv_bytes": page_capacity * page_bytes,
-            "cached_token_capacity": page_capacity * 64, "headroom_bytes": config.headroom_bytes, "page_tokens": 64,
-            "free_device_bytes": free, "total_device_bytes": total,
-            "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
-            "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": workspaces.nbytes, "graphs": len(graphs), "tuning": tuning,
-            "prefill_chunk_size": config.prefill_chunk_size, "prefill_capacities": config.prefill_capacities,
-            "mixed_shapes": config.mixed_shapes,
-            "mixed_prefill": config.mixed_prefill,
-            "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
-            "shard_hyperconnections": config.shard_hyperconnections,
-            "force_moe_decode_a16": config.force_moe_decode_a16,
-            "expert_scale_compression": config.expert_scale_compression,
-            "target_head_quantization": config.target_head_quantization}
+        memory = _base_memory_report(
+            config,
+            g,
+            weights_bytes=weights.allocated_bytes,
+            ngram_request_bytes=table.mailbox.host_view.nbytes,
+            hybrid_state_bytes=state.backing.nbytes,
+            state_rows=state_rows,
+            preparation_state_bytes=state.backed_slots * layout.row_bytes,
+            preparation_state_rows=state.backed_slots,
+            pages=page_capacity,
+            page_bytes=page_bytes,
+            free_device_bytes=free,
+            total_device_bytes=total,
+            allocated_bytes=torch.cuda.memory_allocated(device),
+            reserved_bytes=torch.cuda.memory_reserved(device),
+            completion_output_bytes=completion.nbytes,
+            operator_scratch_bytes=workspaces.nbytes,
+            graphs=len(graphs),
+            tuning=tuning,
+            compiled_decoder=compile_decoder,
+            rank=rank,
+            world_size=shard.world_size,
+        )
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:

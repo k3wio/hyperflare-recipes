@@ -213,6 +213,13 @@ jobs:
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py
+      - name: Run CPU Qwen3.8 active-experts contracts
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_qwen38_moe_active_experts.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

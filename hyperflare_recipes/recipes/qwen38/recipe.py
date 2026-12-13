@@ -66,6 +66,64 @@ _VISION_INPUT_BYTES = 101_711_900
 _VISION_FEATURES = 16_384
 _VISION_TOWER_BYTES_QWEN38 = 326_652_352
 _VISION_TOWER_BYTES_QWEN4_35B = 325_324_224
+MOE_TOPK_NORM_CHOICES = ("token_alpha", "none")
+B12X_SM120_MAX_ACTIVE_EXPERTS = 32
+SM120_CAPABILITIES = ((12, 0), (12, 1))
+# Minimum prefill chunk capacity for 2-microbatch DMA pipelining. Splitting 512
+# routed experts into two halves doubles per-layer expert-weight reads, so
+# overlapping copy-engine all-reduce latency requires chunks of at least 4096
+# tokens.
+_PIPELINED_PREFILL_MIN_TOKENS = 4096
+
+
+def resolve_moe_active_experts(
+    active_experts: int | None,
+    topk_norm: str | None,
+    *,
+    num_experts: int,
+    trained_top_k: int,
+    device_capabilities: tuple[tuple[int, int], ...] = (),
+    tiered_offload: bool = False,
+    require_active_for_norm: bool = False,
+    error_cls: type[Exception] = ValueError,
+    subject: str = "moe_active_experts",
+    norm_subject: str = "moe_topk_norm",
+) -> tuple[int, str | None]:
+    """Validate active routed expert overrides and return `(active_experts, topk_norm)`."""
+    if topk_norm is not None:
+        if topk_norm not in MOE_TOPK_NORM_CHOICES:
+            if error_cls is UsageError:
+                raise UsageError(
+                    f"--moe-topk-norm {topk_norm}: supported modes are {', '.join(MOE_TOPK_NORM_CHOICES)}"
+                )
+            raise error_cls(f"unsupported {norm_subject} {topk_norm!r}")
+        if require_active_for_norm and active_experts is None:
+            raise error_cls("--moe-topk-norm requires --moe-active-experts")
+    resolved = trained_top_k if active_experts is None else active_experts
+    if type(resolved) is not int or not 1 <= resolved <= num_experts:
+        if error_cls is UsageError:
+            raise UsageError(f"--moe-active-experts for {subject} must be an integer 1 through {num_experts}")
+        raise error_cls(f"{subject} must be an integer in [1, {num_experts}], got {resolved!r}")
+    if (
+        resolved > B12X_SM120_MAX_ACTIVE_EXPERTS
+        and any(cap in SM120_CAPABILITIES for cap in device_capabilities)
+    ):
+        if error_cls is UsageError:
+            raise UsageError(
+                f"--moe-active-experts {resolved}: values above "
+                f"{B12X_SM120_MAX_ACTIVE_EXPERTS} are not supported on SM120/121 GPUs "
+                f"(b12x MoE micro and shared-input dynamic kernels support at most "
+                f"{B12X_SM120_MAX_ACTIVE_EXPERTS} routes per token)"
+            )
+        raise error_cls(
+            f"{subject} {resolved} exceeds the SM120/121 b12x ceiling "
+            f"of {B12X_SM120_MAX_ACTIVE_EXPERTS} routes per token"
+        )
+    if resolved == trained_top_k:
+        return resolved, None
+    if tiered_offload:
+        raise error_cls("--moe-active-experts cannot accompany tiered MoE offload")
+    return resolved, "token_alpha" if topk_norm is None else topk_norm
 
 
 def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating, target_layers=_TARGET_PAGE_LAYERS,
@@ -206,6 +264,55 @@ class Qwen38Parameters(RecipeParameters):
         help="store the target vocabulary head as MXFP8 while loading instead of BF16",
         status_label=lambda v: f"target head {v.upper()}" if v else None,
     )
+    moe_active_experts: int | None = param(
+        None,
+        flag="--moe-active-experts",
+        metavar="N",
+        value_type=int,
+        min_value=1,
+        max_fn=lambda _g, ctx: _geometry_for_context(ctx).num_experts,
+        group="advanced options",
+        manifest_key="moe_active_experts",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="checkpoint trained top-k",
+        help="override active routed experts per token in target MoE layers (shared experts and MTP draft remain at trained top-k)",
+        help_extra=lambda _g, ctx: (
+            f"trained top-k: {_geometry_for_context(ctx).num_experts_per_tok}; "
+            f"max {B12X_SM120_MAX_ACTIVE_EXPERTS} on SM120/121"
+        ),
+    )
+    moe_topk_norm: str | None = param(
+        None,
+        flag="--moe-topk-norm",
+        metavar="MODE",
+        choices=MOE_TOPK_NORM_CHOICES,
+        group="advanced options",
+        manifest_key="moe_topk_norm",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="token_alpha when overriding active experts",
+        help="test-time routed-weight norm calibration when --moe-active-experts differs from trained top-k",
+    )
+
+    def effective_moe_active_experts(self, geometry) -> int:
+        return geometry.num_experts_per_tok if self.moe_active_experts is None else self.moe_active_experts
+
+    def effective_moe_topk_norm(self, geometry) -> str | None:
+        if self.effective_moe_active_experts(geometry) == geometry.num_experts_per_tok:
+            return None
+        return "token_alpha" if self.moe_topk_norm is None else self.moe_topk_norm
+
+    def _rejects_odd_row_shard_tp(self, context: ParameterContext) -> bool:
+        geometry = _geometry_for_context(context)
+        active = self.effective_moe_active_experts(geometry)
+        return (
+            active != geometry.num_experts_per_tok
+            and active % 2 != 0
+            and not self.multi_host
+            and self.stream_overlap.enabled
+            and not self.shard_hyperconnections
+            and self.prefill_chunk >= _PIPELINED_PREFILL_MIN_TOKENS
+            and any(gpu.capability == (12, 0) for gpu in context.gpus)
+        )
 
     @property
     def packed_verification(self) -> bool:
@@ -214,9 +321,36 @@ class Qwen38Parameters(RecipeParameters):
             self.tiered_moe_offload.enabled and self.max_concurrency <= 4 and spec.graph_budget is None
         ))
 
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        world_sizes = super().filter_world_sizes(world_sizes, context)
+        if self._rejects_odd_row_shard_tp(context):
+            return tuple(size for size in world_sizes if size == 1)
+        return world_sizes
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         geometry = _geometry_for_context(context)
+        active_experts, _ = resolve_moe_active_experts(
+            self.moe_active_experts,
+            self.moe_topk_norm,
+            num_experts=geometry.num_experts,
+            trained_top_k=geometry.num_experts_per_tok,
+            device_capabilities=tuple(gpu.capability for gpu in context.gpus),
+            tiered_offload=self.tiered_moe_offload.uses_shared_extents,
+            require_active_for_norm=True,
+            error_cls=UsageError,
+            subject=context.alias,
+        )
+        if (
+            context.world_size is not None
+            and context.world_size > 1
+            and self._rejects_odd_row_shard_tp(context)
+        ):
+            raise UsageError(
+                f"--moe-active-experts {active_experts}: odd active expert counts are not "
+                "supported with SM120 row-sharded prefill (16-byte RouteRecord alignment); "
+                "use an even count, TP1, --no-stream-overlap, or --shard-hyperconnections"
+            )
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > geometry.max_position_embeddings
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
@@ -346,8 +480,55 @@ class Qwen38Parameters(RecipeParameters):
             headroom_bytes = min(headroom_bytes, 384 << 20)
         return super().adjust_headroom_bytes(headroom_bytes, context)
 
+    def manifest_parameters(self, context: ParameterContext):
+        entries = [
+            entry
+            for entry in super().manifest_parameters(context)
+            if entry[0] not in ("moe_active_experts", "moe_topk_norm")
+        ]
+        geometry = _geometry_for_context(context)
+        active = self.effective_moe_active_experts(geometry)
+        if active != geometry.num_experts_per_tok:
+            entries.append(("moe_active_experts", ParameterScope.DEPLOYMENT, active))
+            entries.append(("moe_topk_norm", ParameterScope.DEPLOYMENT, self.effective_moe_topk_norm(geometry)))
+        return entries
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        geometry = _geometry_for_context(context)
+        active = self.effective_moe_active_experts(geometry)
+        if active == geometry.num_experts_per_tok:
+            normalized = replace(self, moe_active_experts=None, moe_topk_norm=None)
+        else:
+            norm = self.effective_moe_topk_norm(geometry)
+            normalized = replace(
+                self,
+                moe_active_experts=active,
+                moe_topk_norm=None if norm == "token_alpha" else norm,
+            )
+        return super(Qwen38Parameters, normalized).reproduction_args(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        parts = super().status_parts(context)
+        geometry = _geometry_for_context(context)
+        active = self.effective_moe_active_experts(geometry)
+        if active != geometry.num_experts_per_tok:
+            norm = self.effective_moe_topk_norm(geometry)
+            parts.insert(max(0, len(parts) - 2), f"MoE active experts {active} ({norm})")
+        return parts
+
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
+        if context is not None:
+            geometry = _geometry_for_context(context)
+            active = self.effective_moe_active_experts(geometry)
+            if active == geometry.num_experts_per_tok:
+                result["moe_active_experts"] = None
+                result["moe_topk_norm"] = None
+            else:
+                result["moe_active_experts"] = active
+                result["moe_topk_norm"] = self.effective_moe_topk_norm(geometry)
+        elif self.moe_active_experts is not None and self.moe_topk_norm is None:
+            result["moe_topk_norm"] = "token_alpha"
         checkpoint = None if context is None else context.checkpoint
         if isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.rope_parameters is not None:
             result["rope_parameters"] = dict(checkpoint.rope_parameters)

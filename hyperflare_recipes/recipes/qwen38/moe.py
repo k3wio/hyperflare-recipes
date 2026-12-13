@@ -19,6 +19,7 @@ from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
 from .checkpoint_schema import TEXT_PREFIX
+from .recipe import resolve_moe_active_experts
 from ignition.preparation.persistent import persistent_cat, persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
@@ -227,6 +228,7 @@ class QwenMoeScratch:
     output: torch.Tensor
     shared: SharedExpertScratch
     combined_router_logits: torch.Tensor | None = None
+    routing_router: RouterScratch | None = None
 
     @classmethod
     def allocate(
@@ -240,6 +242,7 @@ class QwenMoeScratch:
         top_k=10,
         output=None,
         pack_router_and_gate: bool = False,
+        routing_top_k: int | None = None,
     ) -> QwenMoeScratch:
         if tokens <= 0:
             raise ValueError("MoE capacity must be positive")
@@ -254,6 +257,13 @@ class QwenMoeScratch:
         else:
             router_logits = zeros(num_experts)
             combined_router_logits = None
+        routing_router = None
+        if routing_top_k is not None and routing_top_k != top_k:
+            if type(routing_top_k) is not int or routing_top_k < top_k:
+                raise ValueError(
+                    f"MoE routing_top_k ({routing_top_k!r}) must be an integer >= top_k ({top_k})"
+                )
+            routing_router = RouterScratch.allocate(tokens, device, experts=num_experts, top_k=routing_top_k)
         return cls(
             router_logits,
             RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
@@ -261,6 +271,7 @@ class QwenMoeScratch:
             zeros(hidden_size) if output is None else output,
             SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size),
             combined_router_logits,
+            routing_router,
         )
 
     def rows(self, tokens: int) -> QwenMoeScratch:
@@ -273,6 +284,7 @@ class QwenMoeScratch:
             self.output[:tokens],
             self.shared.rows(tokens),
             None if self.combined_router_logits is None else self.combined_router_logits[:tokens],
+            None if self.routing_router is None else self.routing_router.rows(tokens),
         )
 
 
@@ -340,6 +352,48 @@ class PreparedSharedExpert(PreparedMLP):
         return shared if routed is None else routed + shared
 
 
+_TOKEN_ALPHA_EPS = 1e-8
+
+
+def calibrate_route_weights(
+    weights: torch.Tensor,
+    *,
+    trained_top_k: int,
+    active_experts: int,
+) -> torch.Tensor:
+    """Apply per-token routed-weight norm calibration (`token_alpha`) to routed softmax weights.
+
+    Given descending FP32 softmax weights produced by `b12x route_topk` prepared at
+    `max(active_experts, trained_top_k)`:
+      - `active_experts == trained_top_k`: returns `weights` unchanged.
+      - `active_experts < trained_top_k`: slices `weights[:, :active_experts].contiguous()`,
+        which already equals `p_i / sum(top-k_train probs)` with native descending tie-breaking,
+        NaN handling, and exact zeroing on padded `num_valid_tokens` rows.
+      - `active_experts > trained_top_k`: divides `weights` by `weights[:, :trained_top_k].sum(-1)`
+        while preserving exact zero weights on padded rows, matching
+        `(sum(top-r probs) / sum(top-k_train probs)) * top_r_renorm`.
+    """
+    if type(trained_top_k) is not int or trained_top_k <= 0:
+        raise ValueError(f"trained_top_k must be a positive integer, got {trained_top_k!r}")
+    if type(active_experts) is not int or active_experts <= 0:
+        raise ValueError(f"active_experts must be a positive integer, got {active_experts!r}")
+    expected_cols = max(trained_top_k, active_experts)
+    if weights.ndim != 2 or weights.shape[1] != expected_cols:
+        raise ValueError(
+            f"weights must have shape [tokens, {expected_cols}], got {tuple(weights.shape)}"
+        )
+    if active_experts == trained_top_k:
+        return weights
+    if active_experts < trained_top_k:
+        return weights[:, :active_experts].contiguous()
+    train_mass = weights[:, :trained_top_k].sum(dim=-1, keepdim=True)
+    return torch.where(
+        train_mass > 0.0,
+        weights / train_mass.clamp_min(_TOKEN_ALPHA_EPS),
+        weights,
+    )
+
+
 class PreparedQwenMoe:
     """Native FP32 routing and shared-expert composition around routed experts.
 
@@ -349,6 +403,8 @@ class PreparedQwenMoe:
     """
 
     _packed_router_gate: bool = False
+    _calibrate_token_alpha: bool = False
+    _slice_trained_routes: bool = False
 
     def __init__(self, source, weights: QwenMoeWeights, *, session: PreparationSession, name: str,
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
@@ -356,11 +412,26 @@ class PreparedQwenMoe:
                  num_valid_tokens: torch.Tensor | None = None, reserve_sms: int = 0,
                  shard_source: torch.Tensor | None = None, allow_row_shard_a4: bool = False,
                  local_shared_scratch: SharedExpertScratch | None = None,
-                 shared_encoding=None):
+                 shared_encoding=None, active_experts: int | None = None,
+                 topk_norm: str | None = None):
         num_experts, hidden_size = weights.experts.num_experts, weights.experts.hidden_size
         if (num_experts, hidden_size) not in ((512, 2560), (256, 2048)):
             raise ValueError("Qwen MoE requires all 512 experts (hidden 2560) or all 256 experts (hidden 2048)")
-        top_k = 10 if num_experts == 512 else 8
+        trained_top_k = 10 if num_experts == 512 else 8
+        device_caps = (
+            (torch.cuda.get_device_capability(source.device),)
+            if source.device.type == "cuda"
+            else ()
+        )
+        top_k, resolved_topk_norm = resolve_moe_active_experts(
+            active_experts,
+            topk_norm,
+            num_experts=num_experts,
+            trained_top_k=trained_top_k,
+            device_capabilities=device_caps,
+            subject="Qwen MoE active_experts",
+            norm_subject="Qwen MoE topk_norm",
+        )
         if tuple(weights.router.shape) != (num_experts, hidden_size):
             raise ValueError(f"Qwen router weight must have geometry [{num_experts}, {hidden_size}]")
         if source.ndim != 2 or source.shape[1] != hidden_size or source.dtype != torch.bfloat16:
@@ -368,16 +439,26 @@ class PreparedQwenMoe:
         if shard_source is not None and num_valid_tokens is not None:
             raise ValueError("sharded MoE routing does not accept full-chunk num_valid_tokens")
         self.hidden_size = hidden_size
+        self.trained_top_k = trained_top_k
         self.top_k = top_k
+        self.topk_norm = resolved_topk_norm
+        self._calibrate_token_alpha = resolved_topk_norm == "token_alpha"
+        self._slice_trained_routes = bool(self._calibrate_token_alpha and top_k < trained_top_k)
+        route_top_k = max(top_k, trained_top_k) if self._calibrate_token_alpha else top_k
         self.source = source
         scratch = (
             QwenMoeScratch.allocate(
                 source.shape[0], source.device, intermediate=weights.experts.intermediate_size,
                 hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
                 pack_router_and_gate=getattr(weights, "router_and_gate", None) is not None,
+                routing_top_k=route_top_k if route_top_k != top_k else None,
             )
             if scratch is None else scratch.rows(source.shape[0])
         )
+        if scratch.router.ids.shape != (source.shape[0], top_k):
+            raise ValueError(
+                f"MoE router scratch top_k ({scratch.router.ids.shape[1]}) must match active_experts ({top_k})"
+            )
         for tensor, width in ((scratch.router_logits, num_experts), (scratch.routed_output, hidden_size), (scratch.output, hidden_size)):
             if tensor.shape != (source.shape[0], width) or tensor.dtype != torch.bfloat16 or tensor.device != source.device or not tensor.is_contiguous():
                 raise ValueError("MoE scratch geometry, BF16 dtype and device must match source")
@@ -424,7 +505,24 @@ class PreparedQwenMoe:
             self.router_projection = UnquantizedProjection(route_in, weights.router, self.router_logits[:route_tokens],
                 session=session, name=f"{name}.router")
             routing_logits = self.router_logits[:route_tokens]
-        self.routing = PreparedRouter(routing_logits, self.router.rows(route_tokens),
+        if route_top_k != top_k:
+            if scratch.routing_router is not None:
+                if (
+                    scratch.routing_router.ids.shape != (source.shape[0], route_top_k)
+                    or scratch.routing_router.ids.device != source.device
+                ):
+                    raise ValueError(
+                        f"MoE routing_router scratch top_k ({scratch.routing_router.ids.shape[1]}) "
+                        f"must match route_top_k ({route_top_k}) on {source.device}"
+                    )
+                routing_scratch = scratch.routing_router.rows(route_tokens)
+            else:
+                routing_scratch = RouterScratch.allocate(
+                    route_tokens, source.device, experts=num_experts, top_k=route_top_k
+                )
+        else:
+            routing_scratch = self.router.rows(route_tokens)
+        self.routing = PreparedRouter(routing_logits, routing_scratch,
             session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
@@ -513,12 +611,40 @@ class PreparedQwenMoe:
             return logits, gate
         return self.router_projection(source), None
 
+    def _route_and_calibrate(
+        self,
+        logits: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        routes = (
+            self.routing(logits)
+            if num_valid_tokens is None
+            else self.routing(logits, num_valid_tokens=num_valid_tokens)
+        )
+        if self._slice_trained_routes:
+            ids = routes.ids[:, :self.top_k].contiguous()
+            weights = calibrate_route_weights(
+                routes.weights,
+                trained_top_k=self.trained_top_k,
+                active_experts=self.top_k,
+            )
+            return ids, weights
+        if self._calibrate_token_alpha:
+            weights = calibrate_route_weights(
+                routes.weights,
+                trained_top_k=self.trained_top_k,
+                active_experts=self.top_k,
+            )
+            return routes.ids, weights
+        return routes.ids, routes.weights
+
     def route_shard_runtime(self, shard_source: torch.Tensor, *, include_shared_gate: bool = True):
         logits, gate = self._project_router_logits(shard_source, include_shared_gate=include_shared_gate)
-        routes = self.routing(logits)
+        route_ids, route_weights = self._route_and_calibrate(logits)
         if not self._packed_router_gate and include_shared_gate:
             gate = self.shared.gate_projection(shard_source)
-        return routes.ids, routes.weights, gate
+        return route_ids, route_weights, gate
 
     def a4_quant_shard_runtime(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize a row-sharded BF16 token slice into A4-packed (x_q, x_sf)."""
@@ -586,9 +712,8 @@ class PreparedQwenMoe:
         logits, packed_gate = self._project_router_logits(source)
         if self._packed_router_gate:
             gate = packed_gate
-        routes = (self.routing(logits) if num_valid_tokens is None
-                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        return routes, projected, gate, pending
+        route_ids, route_weights = self._route_and_calibrate(logits, num_valid_tokens=num_valid_tokens)
+        return route_ids, route_weights, projected, gate, pending
 
     def _finish_shared(self, projected, gate, pending, join_dependency):
         if pending is None:
@@ -609,37 +734,37 @@ class PreparedQwenMoe:
         """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
         if getattr(self.experts, "reduces_into_shared", False):
             raise ValueError("parts_runtime requires separate routed and shared expert outputs")
-        routes, projected, gate, pending = self._project_router_and_shared(
+        route_ids, route_weights, projected, gate, pending = self._project_router_and_shared(
             source, num_valid_tokens=num_valid_tokens, shared_encoded_bases=shared_encoded_bases,
         )
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
             routed, pred_tok = self.experts(
-                source, routes.ids, routes.weights,
+                source, route_ids, route_weights,
                 num_valid_tokens=num_valid_tokens, defer_join=True,
             )
             pending_pred_out[0] = pred_tok
         else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+            routed = self.experts(source, route_ids, route_weights, num_valid_tokens=num_valid_tokens)
         projected, gate = self._finish_shared(projected, gate, pending, routed)
         return routed, projected, gate
 
     def _functional(self, source, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None, shared_encoded_bases=None):
-        routes, projected, gate, pending = self._project_router_and_shared(
+        route_ids, route_weights, projected, gate, pending = self._project_router_and_shared(
             source, num_valid_tokens=num_valid_tokens, shared_encoded_bases=shared_encoded_bases,
         )
         if getattr(self.experts, "reduces_into_shared", False):
-            staged = self.experts.stage_rows(source, routes.ids, routes.weights)
+            staged = self.experts.stage_rows(source, route_ids, route_weights)
             projected, gate = self._finish_shared(projected, gate, pending, staged.rows)
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
             routed, pred_tok = self.experts(
-                source, routes.ids, routes.weights,
+                source, route_ids, route_weights,
                 num_valid_tokens=num_valid_tokens, defer_join=True,
             )
             pending_pred_out[0] = pred_tok
         else:
-            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
+            routed = self.experts(source, route_ids, route_weights, num_valid_tokens=num_valid_tokens)
         projected, gate = self._finish_shared(projected, gate, pending, routed)
         if not combine_output:
             return routed, self.shared.finish_runtime(projected, gate)

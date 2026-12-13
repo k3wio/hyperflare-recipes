@@ -117,10 +117,18 @@ class PreparedMixedRound:
             state = PreparedDecoderState(self.decode_inputs, owner.requests, owner.pool,
                 tokens=batch, rows=batch, mode="decode", maintain_draft_state=False)
             residual = scratch.decode_residual[:batch]
+            moe_override = (
+                dict(
+                    moe_active_experts=owner.moe_active_experts,
+                    moe_topk_norm=getattr(owner, "moe_topk_norm", None),
+                )
+                if getattr(owner, "moe_active_experts", None) is not None
+                else {}
+            )
             decoder_factory(owner.weights, owner.scratch.rows(batch, batch), state, owner.cache,
                 owner.rotary, owner.table, owner.workspaces, self.decode_completion, owner.frame, owner.sequence,
                 session=owner.session, name=name, max_cache_pages=owner.max_cache_pages,
-                residual_output=residual, **owner.collectives)
+                residual_output=residual, **moe_override, **owner.collectives)
             self.decode_sampler = PreparedSampling(self.decoder.scratch.logits[:batch], owner.requests,
                 self.decode_inputs.row_slot_ids[:batch], self.decode_inputs.row_generations[:batch],
                 self.decode_inputs.live_rows, self.decode_completion, owner.frame, owner.sequence,

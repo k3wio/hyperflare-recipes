@@ -161,13 +161,21 @@ class PreparedTarget:
                 and owner.context % (64 * owner.target_weights.shard.world_size) == 0)
             else {}
         )
+        moe_override = (
+            dict(
+                moe_active_experts=owner.moe_active_experts,
+                moe_topk_norm=getattr(owner, "moe_topk_norm", None),
+            )
+            if getattr(owner, "moe_active_experts", None) is not None
+            else {}
+        )
         self.forward = PreparedDecoder(owner.target_weights, target_scratch, self.state,
             owner.cache, owner.rotary, owner.table, workspace,
             owner.completion, owner.frame, owner.sequence, session=session, name=name,
             max_cache_pages=owner.max_cache_pages, verification=True,
             gdn_records=owner.records if wide else None, gdn_in_place=not wide,
             vocabulary_parallel=vocabulary_parallel,
-            **qsa_shard, **collectives)
+            **moe_override, **qsa_shard, **collectives)
         self.forward.capture_context(metadata, owner.weights.config.draft, examples=owner.examples)
         self.auxiliary = self.forward.auxiliary
         self.local_logits = self.forward.local_logits
@@ -234,10 +242,13 @@ class SpeculativePreparation(DFlash2Preparation):
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
                  block_proposal_broadcast=False, shortlist_only=False,
-                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None):
+                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
+                 moe_active_experts: int | None = None, moe_topk_norm: str | None = None):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
+        self.moe_active_experts = moe_active_experts
+        self.moe_topk_norm = moe_topk_norm
         device = pool.backing.device
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)

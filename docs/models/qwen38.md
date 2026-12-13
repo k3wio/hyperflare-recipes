@@ -71,6 +71,25 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   - `--steering-sidecar PATH`: removes up to two orthonormal directions from
     attention outputs scaled per request by `core_parameters.steering_scale` in
     `[0, 1]`.
+  - `--moe-active-experts N` and `--moe-topk-norm {token_alpha,none}`: overrides
+    the number of active routed experts per token in target MoE layers (`1..512`
+    for `qwen3.8-flash` with trained top-k `10`; `1..256` for `qwen4-35b-a3b`
+    with trained top-k `8`; capped at `1..32` on SM120/SM121 GPUs to match the
+    `b12x` MoE micro and shared-input dynamic 32-route-per-token ceiling) while
+    keeping checkpoint `config.json` validation, shared experts, and classic MTP
+    draft routing at trained top-k. When `N`
+    differs from trained top-k, `--moe-topk-norm` defaults to `token_alpha`
+    (per-token routed-weight norm calibration scaling top-`N` softmax weights by
+    `sum(top-N probs) / sum(top-k_train probs)` while preserving zero weights on
+    padded rows; pass `--moe-topk-norm none` for raw top-`N` softmax
+    renormalization); when unset or equal to trained top-k, no calibration ops
+    are emitted.
+    Incompatible with tiered MoE offload (`--enable-offload` /
+    `--offload-extents-dir`). On SM120 single-host row-sharded prefill
+    (`RouteRecord` 16-byte alignment, prefill chunk size at least 4096), odd
+    `N` narrows multi-GPU automatic planning to TP1 (`filter_world_sizes`) and
+    rejects explicit TP > 1 unless `--no-stream-overlap` or
+    `--shard-hyperconnections` is set.
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":

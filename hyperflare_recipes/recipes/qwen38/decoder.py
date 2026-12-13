@@ -20,6 +20,7 @@ from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
 
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .recipe import _PIPELINED_PREFILL_MIN_TOKENS, resolve_moe_active_experts
 from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
@@ -264,7 +265,9 @@ class DecoderScratch:
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
                  geometry: QwenGeometry = QWEN38_GEOMETRY,
-                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False):
+                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False,
+                 moe_active_experts: int | None = None,
+                 moe_topk_norm: str | None = None):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -276,6 +279,17 @@ class DecoderScratch:
         from .ple import PLEScratch
 
         g = geometry
+        top_k, resolved_topk_norm = resolve_moe_active_experts(
+            moe_active_experts,
+            moe_topk_norm,
+            num_experts=g.num_experts,
+            trained_top_k=g.num_experts_per_tok,
+        )
+        routing_top_k = (
+            g.num_experts_per_tok
+            if resolved_topk_norm == "token_alpha" and top_k < g.num_experts_per_tok
+            else None
+        )
         if hyperconnection_lowrank is None:
             hyperconnection_lowrank = g.hc_lowrank
 
@@ -301,8 +315,9 @@ class DecoderScratch:
         moe = QwenMoeScratch.allocate(
             tokens, device, intermediate=g.moe_intermediate_size // world_size,
             output=block_output, hidden_size=g.hidden_size,
-            num_experts=g.num_experts, top_k=g.num_experts_per_tok,
+            num_experts=g.num_experts, top_k=top_k,
             pack_router_and_gate=pack_router_and_gate,
+            routing_top_k=routing_top_k,
         )
         hc = HyperconnectionScratch.allocate(
             tokens, device, projected=projected, block_input=block_input,
@@ -325,11 +340,6 @@ class DecoderScratch:
             None if self.local_logits is None else self.local_logits[:sequences])
 
 
-# Minimum prefill chunk capacity for 2-microbatch DMA pipelining. Splitting 512
-# routed experts into two halves doubles per-layer expert-weight reads, so
-# overlapping copy-engine all-reduce latency requires chunks of at least 4096
-# tokens.
-_PIPELINED_PREFILL_MIN_TOKENS = 4096
 _SINGLE_ROW_FINAL_MIXER_MIN_TOKENS = 2048
 
 
@@ -350,6 +360,18 @@ class _RowShardAttPack:
     mode: str = "bf16"
     pack_cols: int = 0
     ba_local_cols: int = 0
+
+
+def _ffn_pack_cols(hidden_size: int, top_k: int) -> int:
+    """Return the 64-element (128-byte) aligned BF16 column count for packed FFN shard gathers.
+
+    Inductor's comprehensive padding aligns row strides above 1024 elements to 128 bytes
+    (64 BF16 elements). Keeping the packed [hidden, RouteRecord, shared_gate] width a
+    multiple of 64 keeps ``torch.cat`` and ``ConcurrentGatherShards`` send clones strictly
+    contiguous so start and join custom ops share one allocation under combined memory
+    planning instead of splitting into a short-lived copy while the auxiliary gather runs.
+    """
+    return ((hidden_size + 4 * top_k + 1 + 63) // 64) * 64
 
 
 def _ba_col_offset_i32(rank: int, world_size: int, ba_full_cols: int) -> int:
@@ -551,7 +573,8 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None, vocabulary_parallel: bool = False):
+                 lookahead_inputs=None, vocabulary_parallel: bool = False,
+                 moe_active_experts: int | None = None, moe_topk_norm: str | None = None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -570,6 +593,25 @@ class PreparedDecoder:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
         self.geometry = g = getattr(weights, "geometry", QWEN38_GEOMETRY)
+        device_caps = (
+            (torch.cuda.get_device_capability(scratch.hidden.device),)
+            if scratch.hidden.device.type == "cuda"
+            else ()
+        )
+        active_experts, resolved_topk_norm = resolve_moe_active_experts(
+            moe_active_experts,
+            moe_topk_norm,
+            num_experts=g.num_experts,
+            trained_top_k=g.num_experts_per_tok,
+            device_capabilities=device_caps,
+        )
+        moe_router_ids = getattr(getattr(getattr(scratch, "moe", None), "router", None), "ids", None)
+        if isinstance(moe_router_ids, torch.Tensor) and moe_router_ids.ndim == 2 and moe_router_ids.shape[1] != active_experts:
+            raise ValueError(
+                f"decoder MoE scratch top_k ({moe_router_ids.shape[1]}) must match moe_active_experts ({active_experts})"
+            )
+        self.moe_active_experts = active_experts
+        self.moe_topk_norm = resolved_topk_norm
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
         self._tiered_moe = TieredMoeRuntime.from_weights(weights)
@@ -711,10 +753,15 @@ class PreparedDecoder:
                 and half % shard.world_size == 0
             ):
                 st = half // shard.world_size
+                if self.moe_active_experts % 2 != 0:
+                    raise ValueError(
+                        "SM120 row-sharded prefill requires even moe_active_experts "
+                        f"(16-byte RouteRecord alignment), got {self.moe_active_experts}"
+                    )
                 # Pack BF16 hidden + RouteRecord (4 * top_k BF16 cols) + padded shared gate
-                # to a 32-element (64-byte) aligned row width so Inductor keeps rows strictly
-                # contiguous without stride padding.
-                ffn_pack_cols = ((g.hidden_size + 4 * g.num_experts_per_tok + 1 + 31) // 32) * 32
+                # to a 64-element (128-byte) aligned row width so Inductor's comprehensive
+                # padding keeps rows strictly contiguous without stride padding.
+                ffn_pack_cols = _ffn_pack_cols(g.hidden_size, self.moe_active_experts)
                 cand_ffn_local = torch.zeros((st, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
                 cand_ffn_full = torch.zeros((half, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
                 will_single_row_residual = (
@@ -789,7 +836,7 @@ class PreparedDecoder:
                             and getattr(lw.moe, "shared_replicated", None) is not None
                             for lw in weights.layers[1:]
                         ):
-                            a4_route_cols = packed_a4_route_columns(g.hidden_size, g.num_experts_per_tok)
+                            a4_route_cols = packed_a4_route_columns(g.hidden_size, self.moe_active_experts)
                             cand_ffn_a4_sh = torch.zeros((st, a4_route_cols), dtype=torch.bfloat16, device=dev)
                             cand_ffn_a4_full = torch.zeros((half, a4_route_cols), dtype=torch.bfloat16, device=dev)
                             if PreparedGatherShards.fits(runtime, cand_ffn_a4_sh, cand_ffn_a4_full):
@@ -1086,11 +1133,16 @@ class PreparedDecoder:
                 runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_hc_triton_gate,
                 mxfp8_output_mode=mlp_mxfp8_mode,
                 emit_mxfp8_scale_rows=False)
+            moe_override = (
+                dict(active_experts=self.moe_active_experts, topk_norm=self.moe_topk_norm)
+                if self.moe_active_experts != g.num_experts_per_tok
+                else {}
+            )
             if is_single_row_tail:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
                     workspace=workspaces, projection_workspace=workspaces, prefill=False,
-                    num_valid_tokens=None)
+                    num_valid_tokens=None, **moe_override)
             else:
                 # Pipelined prefill overlaps cooperative routed experts on the main
                 # stream with auxiliary-stream collectives; reserving SMs keeps the
@@ -1107,7 +1159,7 @@ class PreparedDecoder:
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
                     local_shared_scratch=local_shared_scratch if layer_sharded else None,
-                    shared_encoding=shared_encoding)
+                    shared_encoding=shared_encoding, **moe_override)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if is_single_row_tail:
                 self.row_shard_ffn_pack.append("bf16_routes")
@@ -1191,7 +1243,7 @@ class PreparedDecoder:
                         self.shard_tokens,
                         half,
                         hidden=g.hidden_size,
-                        top_k=g.num_experts_per_tok,
+                        top_k=self.moe_active_experts,
                         device=source.device,
                     )
                     warmed_a4_route_pack = True
@@ -1738,9 +1790,9 @@ class PreparedDecoder:
         route_ids, route_weights, gate = moe.route_shard_runtime(mixed_shard)
         packed_routes = RouteRecord.empty(route_ids.shape[0], route_ids.shape[1], route_ids.device)
         packed_routes.write(route_ids, route_weights)
-        # Pad the [st, 1] BF16 shared gate so total packed row width is 32-aligned (64 bytes).
+        # Pad the [st, 1] BF16 shared gate so total packed row width is 64-aligned (128 bytes).
         base_cols = mixed_shard.shape[1] + packed_routes.packed.shape[1]
-        pad_cols = ((base_cols + 1 + 31) // 32) * 32 - base_cols
+        pad_cols = _ffn_pack_cols(mixed_shard.shape[1], route_ids.shape[1]) - base_cols
         return torch.cat((mixed_shard, packed_routes.packed, gate.expand(-1, pad_cols)), dim=1)
 
     @staticmethod
@@ -1791,7 +1843,7 @@ class PreparedDecoder:
             x_q, x_sf, route_ids, route_weights = unpack_a4_routes(
                 packed_full,
                 hidden=self.geometry.hidden_size,
-                top_k=self.geometry.num_experts_per_tok,
+                top_k=self.moe_active_experts,
             )
             return moe.run_gathered_a4_runtime(x_q, x_sf, route_ids, route_weights)
         return self._run_ffn_gathered(moe, packed_full)
