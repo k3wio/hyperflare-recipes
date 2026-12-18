@@ -1912,7 +1912,7 @@ class PreparedMistral5MTP:
         all_reduce: Callable[..., torch.Tensor] | None = None,
         vocab_all_gather: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         sample_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
-        activation_mode: str = "quantized",
+        activation_mode: str = "auto",
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
     ) -> None:
