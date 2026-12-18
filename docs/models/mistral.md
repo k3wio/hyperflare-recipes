@@ -39,10 +39,13 @@
   omit vision weights and graphs.
 - **Speculation (MTP):** 1-layer Megatron-norm depth-3 Shortcut Latent MoE
   drafter with BF16 Sparse MQA KV cache and FP8 DSA index cache (1-token
-  shifted draft page table). Speculative decode uses a compact accept-absorption
-  lane sized to the maximum speculative token capacity rather than the full
-  prefill lane; the single-row prefill indexer page table uses a zero-stride
-  view. On tensor-parallel topologies, speculative MTP draft proposals, target
+  shifted draft page table). Prepared speculative graphs match each batch
+  capacity with a dedicated MTP decode lane and vocabulary all-gather, and
+  match each prefill chunk and speculative verification token count with a
+  cache-write absorption lane sharing offset-zero slices of the prefill
+  cache-write scratch; TP all-reduces and vocabulary all-gathers write directly
+  into disjoint destination buffers without post-collective copies. On
+  tensor-parallel topologies, speculative MTP draft proposals, target
   verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
   and raw logprobs operate directly on rank-local FP32 vocabulary shards via
   compact summary all-gathers instead of gathering full 262,144-wide FP32
