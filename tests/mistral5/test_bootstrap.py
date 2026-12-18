@@ -784,3 +784,86 @@ def test_rank_cleanup_releases_graphs_decoders_session_grammar_and_collectives_c
         "close:collective",
         "close:vocab",
     ]
+
+
+def test_fp8_block128_kv_write_compile_job_declares_program_cpu(monkeypatch) -> None:
+    """Verify _fp8_kv_write_plan declares a pickle-safe CompileJob with matching strides and meta tensors."""
+    from contextlib import nullcontext
+    import pickle
+
+    from b12x.attention.qsa import _fp8_block128_kv as fp8_kv_mod
+    from b12x.preparation import BackendConfig, plan_compile_jobs
+
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        _fp8_kv_write_plan,
+        compile_fp8_block128_kv_write,
+    )
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+
+    cfg = _tiny_mistral5_config()
+    pool = Mistral5StatePool.for_model(cfg, slots=2, pages=4, device="cpu", include_mtp=False)
+    cache = pool.sparse_mqa(1)
+    assert cache.fp8_kv_cache and cache.key_scales is not None and cache.value_scales is not None
+
+    tokens = 16
+    q_size = cfg.n_heads * cfg.head_dim
+    kv_size = cfg.n_kv_heads * cfg.head_dim
+    qkv = torch.zeros((tokens, q_size + 2 * kv_size), dtype=torch.bfloat16)
+    k_view = qkv[:, q_size : q_size + kv_size].view(tokens, cfg.n_kv_heads, cfg.head_dim)
+    v_view = qkv[:, q_size + kv_size :].view(tokens, cfg.n_kv_heads, cfg.head_dim)
+    slots = torch.full((tokens,), -1, dtype=torch.int64)
+
+    plan = _fp8_kv_write_plan(k_view, v_view, cache, slots, device=torch.device("cpu"))
+    fake_dev = SimpleNamespace(ordinal=0)
+    jobs = plan_compile_jobs(plan, BackendConfig(backend="triton"), fake_dev)
+    assert len(jobs) == 1
+    roundtripped = pickle.loads(pickle.dumps(jobs[0], protocol=5))
+    assert roundtripped.factory == "hyperflare_recipes.recipes.mistral5.attention:compile_fp8_block128_kv_write"
+
+    from typing import NamedTuple
+
+    class _FakeProgram(NamedTuple):
+        dialect: str
+        key: str
+        name: str
+
+    captured_calls: list[tuple[tuple[int, int], tuple[object, ...], dict[str, object]]] = []
+    fake_program = _FakeProgram(dialect="triton", key="deadbeef", name="_write_fp8_block128_kv_kernel")
+
+    def _fake_launch_triton(kernel, grid, *args, **kwargs):
+        from b12x._lib.compile_plan import record_program
+
+        assert kernel is fp8_kv_mod._write_fp8_block128_kv_kernel
+        captured_calls.append((grid, args, kwargs))
+        record_program(fake_program)
+        return fake_program
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(fp8_kv_mod, "launch_triton", _fake_launch_triton)
+    state = roundtripped.invoke()
+    assert state.__b12x_programs__ == (fake_program,)
+    assert len(captured_calls) == 1
+    grid, args, kwargs = captured_calls[0]
+    assert grid == (1, cfg.n_kv_heads)
+    assert kwargs == {"HEAD_DIM": cfg.head_dim, "GROUP": 128, "num_warps": 1}
+    # Verify all 16 stride arguments match the real k_view, v_view, and pool cache strides exactly.
+    expected_strides = (
+        int(k_view.stride(0)),
+        int(k_view.stride(1)),
+        int(v_view.stride(0)),
+        int(v_view.stride(1)),
+        int(cache.key_cache.stride(0)),
+        int(cache.key_cache.stride(1)),
+        int(cache.key_cache.stride(2)),
+        int(cache.value_cache.stride(0)),
+        int(cache.value_cache.stride(1)),
+        int(cache.value_cache.stride(2)),
+        int(cache.key_scales.stride(0)),
+        int(cache.key_scales.stride(1)),
+        int(cache.key_scales.stride(2)),
+        int(cache.value_scales.stride(0)),
+        int(cache.value_scales.stride(1)),
+        int(cache.value_scales.stride(2)),
+    )
+    assert args[7:23] == expected_strides
+    assert compile_fp8_block128_kv_write(*roundtripped.args).__b12x_programs__ == (fake_program,)
