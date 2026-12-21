@@ -55,6 +55,7 @@ from hyperflare_recipes.components.vocabulary_sampling import (
 from hyperflare_recipes.components.steering import gather_token_steering_scale
 from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.parameters import TieredMoeOffloadParameters
 from ignition.components.capacity import (
     batch_capacities,
@@ -2465,6 +2466,12 @@ def _prepare_rank_body(
         )
         session.__enter__()
         cleanup.session = session
+        register_benchmark_state(
+            session,
+            pool.reserved_backing,
+            storage=pool.reserved_backing,
+            restore=pool.clear_for_preparation,
+        )
         min_reserve_sms = 0
         if config.stream_overlap and context is not None:
             min_reserve_sms = max(
