@@ -35,6 +35,8 @@ from hyperflare_recipes.components.grammar_delivery import (
 )
 from hyperflare_recipes.components.maintenance import PreparedMaintenance as StateMaintenance
 from hyperflare_recipes.components.packed_prefill import (
+    DEFAULT_PACKED_PREFILL_CANDIDATES,
+    SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
     has_terminal_prefill_op,
     packed_prefill_graph_name,
     packed_prefill_max_batch,
@@ -157,19 +159,16 @@ _COMPILED_KINDS = ("vision", "resume", "init", "restore", "snapshot")
 _SIDE_STREAM_PURPOSE = "mistral5-shortcut-moe"
 
 # Mistral 5 has no bounded suffix replay window cap, so packed text-only terminal_prefill graphs
-# cover both short prefix-warmed bursts (W_req=128) and medium/long concurrent bursts (W_req=256, 512).
+# extend the shared W_req=128 defaults with medium/long concurrent bursts (W_req=256, 512).
 MISTRAL5_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
-    (4, 128, 512),
-    (8, 128, 1024),
-    (16, 128, 1024),
-    (16, 128, 2048),
+    *DEFAULT_PACKED_PREFILL_CANDIDATES,
     (4, 256, 1024),
     (8, 256, 2048),
     (4, 512, 2048),
     (8, 512, 4096),
 )
 MISTRAL5_SMALL_BATCH_PACKED_PREFILL_CANDIDATES: tuple[tuple[int, int, int], ...] = (
-    (2, 128, 256),
+    *SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
     (2, 256, 512),
     (2, 512, 1024),
 )
@@ -787,31 +786,10 @@ class _Mistral5Maintenance:
         self.state.apply(totals, admission_errors=admission_errors)
 
 
-def _decoder_needs_token_page_table(
-    decoder: PreparedMistral5Decoder,
-    *,
-    shards: ContextShards | None,
-) -> bool:
-    """Return True when packed prefill must materialize per-token ``token_page_table`` rows.
-
-    DCP sharded slot math and ungrouped DSA indexers read ``token_page_table`` directly;
-    grouped request-ID indexers on TP1/non-DCP read ``page_table`` and ``request_ids``.
-    """
-    if shards is not None:
-        return True
-    indexers = [
-        block.mixer.indexer
-        for block in decoder.blocks
-        if block.spec.is_sparse_mqa and block.mixer.indexer is not None
-    ]
-    return not indexers or any(not getattr(idx, "_use_grouped_request_ids", False) for idx in indexers)
-
-
 class _Mistral5Batch:
     """Validate packed request submissions and populate bound ``Mistral5Metadata`` on GPU."""
 
     state_capacity: torch.Tensor | None = None
-    populate_token_page_table: bool = True
 
     def __init__(
         self,
@@ -826,7 +804,6 @@ class _Mistral5Batch:
         validate_prefill=None,
         shards: ContextShards | None = None,
         max_query_tokens: int | None = None,
-        populate_token_page_table: bool = True,
     ) -> None:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"Mistral 5 batch mode must be 'prefill' or 'decode', got {mode!r}")
@@ -867,7 +844,6 @@ class _Mistral5Batch:
         self.blocks = int(inputs.page_tables.shape[1])
         self.validate_prefill = validate_prefill
         self.shards = shards
-        self.populate_token_page_table = bool(populate_token_page_table or shards is not None)
         self.page_tokens = PAGE_TOKENS if shards is None else shards.page_tokens
         device = requests.generation.device
         self.token_ids_i64 = torch.zeros((tokens,), dtype=torch.int64, device=device)
@@ -1081,8 +1057,7 @@ class _Mistral5Batch:
             live = offsets < ends[-1]
             within = (offsets - starts[row_idx]).to(torch.int64)
             pos = positions[row_idx] + within
-            if self.populate_token_page_table:
-                meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
+            meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
             if self.shards is None:
                 page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
                 phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
@@ -1109,7 +1084,7 @@ class _Mistral5Batch:
                 meta.sparse_mqa.cache_lengths.copy_(local_lens)
                 if meta.sparse_mqa.local_positions is not None:
                     meta.sparse_mqa.local_positions.copy_(local_lens.to(torch.int64) - 1)
-            # Mark padded tail rows with request_ids = -1 so grouped FP8 DSA never spawns dummy groups.
+            # Mark padded tail rows with request_ids = -1 so PreparedSelectedAttention and absorb_packed skip them.
             meta.sparse_mqa.request_ids.copy_(torch.where(valid_pos, row_idx, -1).to(torch.int32))
             src_idx = (source_starts[row_idx] + within).clamp(0, self.tokens - 1)
             tok_i64 = torch.where(valid_pos, b.token_ids[src_idx], 0)
@@ -1804,6 +1779,7 @@ class _PreparedSpeculativeRound:
             mode="decode",
             shard=ctx.weights.shard,
             pages=ctx.pool.memory_capacity[1:],
+            state_capacity=ctx.pool.memory_capacity[:1],
             shards=ctx.shards,
         )
         val_buf = torch.zeros((1, max(8, 2 * ctx.requests.capacity)), dtype=torch.bfloat16, device=device)
@@ -3475,7 +3451,7 @@ def _prepare_rank_body(
                 scratch=shared_prefill_scratch.rows(packed_tokens, logit_rows=batch_rows),
                 name=base_name,
                 stream_overlap=prefill_stream_overlap,
-                indexer_supertile_k=prefill_indexer_supertile_k,
+                indexer_supertile_k=0,
                 runtime=prefill_runtime,
                 vocabulary_runtime=vocabulary_collective,
                 coordinator=coordinator,
@@ -3493,7 +3469,6 @@ def _prepare_rank_body(
                 validate_prefill=None,
                 shards=dcp_shards,
                 max_query_tokens=req_tokens,
-                populate_token_page_table=_decoder_needs_token_page_table(decoder, shards=dcp_shards),
             )
             generation = _PreparedTextGeneration(
                 decoder,
@@ -3589,6 +3564,7 @@ def _prepare_rank_body(
                         mode="decode",
                         shard=shard,
                         pages=pool.memory_capacity[1:],
+                        state_capacity=pool.memory_capacity[:1],
                         shards=dcp_shards,
                     )
                     generation = _PreparedTextGeneration(

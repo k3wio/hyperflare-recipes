@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 from dataclasses import replace
@@ -14,10 +15,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from hyperflare_recipes import recipes
 from hyperflare_recipes.components.collectives import DMA_PREFILL_TOKENS
-from hyperflare_recipes.components.packed_prefill import packed_prefill_graph_name
+from hyperflare_recipes.components.packed_prefill import (
+    DEFAULT_PACKED_PREFILL_CANDIDATES,
+    SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
+    packed_prefill_graph_name,
+)
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.parameters import PackedPrefillParameters
 from hyperflare_recipes.recipes.mistral5 import bootstrap as bmod
@@ -32,11 +38,14 @@ from hyperflare_recipes.recipes.mistral5.bootstrap import (
     _PreparedMTPPrefill,
     _PreparedTextGeneration,
     _absorb_capacities,
-    _decoder_needs_token_page_table,
     _one_shot_all_reduce_tokens,
     _preparation_identities,
 )
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+from hyperflare_recipes.recipes.mistral5.dcp import ContextShards
 from hyperflare_recipes.recipes.mistral5.decoder import (
+    DecoderScratch,
+    DecoderWorkspaces,
     Mistral5Metadata,
     PreparedMistral5Decoder,
     _expand_embedding_kernel,
@@ -44,9 +53,18 @@ from hyperflare_recipes.recipes.mistral5.decoder import (
     _num_warps_for_block,
 )
 from hyperflare_recipes.recipes.mistral5.frontend import VOCABULARY
+from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
 from hyperflare_recipes.recipes.mistral5.mtp import MTP_PAGE_SIZE, PreparedMistral5MTP
-from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS
+from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS, Mistral5StatePool
 from hyperflare_recipes.recipes.mistral5.recipe import RECIPE, Mistral5Parameters
+from hyperflare_recipes.recipes.mistral5.weights import (
+    BlockWeights,
+    DSAIndexerWeights,
+    GDPWeights,
+    Mistral5Weights,
+    SparseMQAWeights,
+    WideResidualWeights,
+)
 from ignition.components.capacity import serving_modes, speculative_token_capacity
 from ignition.components.completion import (
     CompletionOutputs,
@@ -63,6 +81,7 @@ from ignition.components.sampling import (
 from ignition.parameters import ParameterContext
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
+from ignition.preparation.tuning import RecordedPreparationSession
 
 
 def _require_cuda() -> torch.device:
@@ -95,6 +114,14 @@ def test_packed_prefill_parameters_and_shape_catalog_cpu(monkeypatch: pytest.Mon
     assert "--packed-prefill" in enabled_params.reproduction_args(ctx)
     assert enabled_params.to_dict(ctx)["packed_prefill"] is True
     assert RECIPE.parameters.to_dict(ctx)["packed_prefill"] is False
+
+    # Shared packed prefill candidate defaults stay composed cleanly inside Mistral 5 catalogs.
+    assert MISTRAL5_PACKED_PREFILL_CANDIDATES[: len(DEFAULT_PACKED_PREFILL_CANDIDATES)] == (
+        DEFAULT_PACKED_PREFILL_CANDIDATES
+    )
+    assert MISTRAL5_SMALL_BATCH_PACKED_PREFILL_CANDIDATES[: len(SMALL_BATCH_PACKED_PREFILL_CANDIDATES)] == (
+        SMALL_BATCH_PACKED_PREFILL_CANDIDATES
+    )
 
     # Small-batch and standard-batch shape selection across concurrency and chunk limits.
     cases = [
@@ -198,8 +225,8 @@ def test_packed_prefill_identities_and_sizing_helpers_cpu() -> None:
     assert 512 <= one_shot_dma < DMA_PREFILL_TOKENS
 
 
-def test_shared_token_page_table_and_decoder_needs_helper_cpu() -> None:
-    """Packed shapes share one token_page_table slice and skip copying when all indexers use grouped request IDs."""
+def test_shared_token_page_table_allocation_cpu() -> None:
+    """Packed shapes share one caller-owned token_page_table slice and validate shape/dtype/contiguity."""
     blocks = 16
     shared_backing = torch.zeros((2048, blocks), dtype=torch.int32)
     meta_a = Mistral5Metadata.allocate(
@@ -244,26 +271,148 @@ def test_shared_token_page_table_and_decoder_needs_helper_cpu() -> None:
             512, 4, blocks, "cpu", token_page_table=shared_backing[:1024:2]
         )
 
-    def _make_decoder(grouped_flags: tuple[bool, ...]):
-        blocks_list = [
-            SimpleNamespace(spec=SimpleNamespace(is_sparse_mqa=False), mixer=object()),
-            *[
-                SimpleNamespace(
-                    spec=SimpleNamespace(is_sparse_mqa=True),
-                    mixer=SimpleNamespace(indexer=SimpleNamespace(_use_grouped_request_ids=flag)),
-                )
-                for flag in grouped_flags
-            ],
-        ]
-        return SimpleNamespace(blocks=tuple(blocks_list))
 
-    # Empty indexers, any ungrouped indexer, or DCP shards all require materializing token_page_table.
-    assert _decoder_needs_token_page_table(_make_decoder(()), shards=None) is True
-    assert _decoder_needs_token_page_table(_make_decoder((False,)), shards=None) is True
-    assert _decoder_needs_token_page_table(_make_decoder((True, False)), shards=None) is True
-    assert _decoder_needs_token_page_table(_make_decoder((True, True)), shards=object()) is True
-    # Only when every SparseMQA indexer uses grouped request_ids on non-DCP can the copy be skipped.
-    assert _decoder_needs_token_page_table(_make_decoder((True, True)), shards=None) is False
+@pytest.mark.parametrize("rank", [0, 1])
+def test_packed_prefill_dcp_batch_metadata_cpu(rank: int) -> None:
+    """_Mistral5Batch packed DCP (world=2) computes local_pos, token_slots, local_tokens, and compaction."""
+    device = torch.device("cpu")
+    world = 2
+    vocab, cap, rows, max_query, packed_tokens, blocks = 4096, 8, 4, 16, 32, 4
+    shards = ContextShards.on(rank, world, device)
+    assert shards.page_tokens == PAGE_TOKENS * world == 128
+
+    requests = SimpleNamespace(
+        capacity=cap,
+        vocab_size=vocab,
+        generation=torch.zeros(cap, dtype=torch.int64),
+        status=torch.zeros(cap, dtype=torch.int32),
+        error_code=torch.zeros(cap, dtype=torch.int32),
+        consumed_tokens=torch.zeros(cap, dtype=torch.int64),
+        pending_token=torch.full((cap,), -1, dtype=torch.int64),
+    )
+    inputs = BatchInputs.allocate(packed_tokens, blocks, device, capacity=cap)
+    meta = Mistral5Metadata.allocate(
+        packed_tokens,
+        rows,
+        blocks,
+        device,
+        shared_page_table=False,
+        use_local_positions=True,
+        logit_rows=rows,
+    )
+
+    class _CPUTokenState:
+        def __init__(self) -> None:
+            self.pending_tokens = torch.full((rows,), -1, dtype=torch.int64)
+            self.positions = torch.zeros(rows, dtype=torch.int64)
+            self.active = torch.zeros(rows, dtype=torch.int32)
+
+        def gather(self) -> None:
+            row_ids = torch.arange(rows, dtype=torch.int64)
+            slots = inputs.row_slot_ids[:rows].long()
+            safe = slots.clamp(0, cap - 1)
+            valid = (row_ids < inputs.live_rows) & (slots >= 0) & (slots < cap)
+            valid &= inputs.row_generations[:rows] == requests.generation[safe]
+            valid &= requests.status[safe] == RUNNING
+            self.pending_tokens.copy_(torch.where(valid, requests.pending_token[safe], -1))
+            self.positions.copy_(torch.where(valid, requests.consumed_tokens[safe], 0))
+            self.active.copy_(valid.to(torch.int32))
+
+    batch = _Mistral5Batch.__new__(_Mistral5Batch)
+    batch.inputs = inputs
+    batch.requests = requests
+    batch.metadata = meta
+    batch.mode = "prefill"
+    batch.shard = TensorParallelShard(rank, world)
+    batch.pages = torch.tensor([32], dtype=torch.int64)
+    batch.state_capacity = torch.tensor([16], dtype=torch.int64)
+    batch.rows = rows
+    batch.tokens = packed_tokens
+    batch.max_query_tokens = max_query
+    batch.capacity = cap
+    batch.blocks = blocks
+    batch.validate_prefill = None
+    batch.shards = shards
+    batch.page_tokens = shards.page_tokens
+    batch.token_ids_i64 = torch.zeros((packed_tokens,), dtype=torch.int64)
+    batch.token_state = _CPUTokenState()
+
+    # Lane 0 (slot 0, state 2): rejected via out-of-range token id (len 4) -> must NOT shift lane 1 or 2.
+    # Lane 1 (slot 1, state 3): continuing at global pos 126 (len 6 -> 126..131, crosses DCP page_tokens=128 boundary!).
+    # Lane 2 (slot 2, state 4): fresh at global pos 0 (len 5 -> 0..4).
+    # Lane 3: inactive tail (live_rows=3, padded rows [11:32]).
+    for slot, epoch, consumed in ((0, 1, 0), (1, 2, 126), (2, 3, 0)):
+        requests.generation[slot] = epoch
+        requests.status[slot] = RUNNING
+        requests.consumed_tokens[slot] = consumed
+        requests.pending_token[slot] = -1
+
+    inputs.request_state_rows[0, 0] = 2
+    inputs.request_state_rows[1, 0] = 3
+    inputs.request_state_rows[2, 0] = 4
+    inputs.page_tables[0, 0] = 1
+    inputs.page_tables[1, 0] = 4  # covers global 0..127 (local 0..63)
+    inputs.page_tables[1, 1] = 9  # covers global 128..255 (local 64..127)
+    inputs.page_tables[2, 0] = 6  # covers global 0..127 (local 0..63)
+    inputs.row_slot_ids[:rows].copy_(torch.tensor([0, 1, 2, -1], dtype=torch.int32))
+    inputs.row_generations[:rows].copy_(torch.tensor([1, 2, 3, 0], dtype=torch.int64))
+    inputs.live_rows[0] = 3
+    inputs.query_lengths[:rows].copy_(torch.tensor([4, 6, 5, 0], dtype=torch.int32))
+    tok0_bad = [10, vocab + 9, 12, 13]
+    tok1 = [201, 202, 203, 204, 205, 206]
+    tok2 = [301, 302, 303, 304, 305]
+    inputs.token_ids[:15].copy_(torch.tensor(tok0_bad + tok1 + tok2, dtype=torch.int64))
+
+    val_in, present = batch.validate(draft_tables=None)
+    # Simulate TP2 all-reduce sum across 2 identical ranks.
+    totals = val_in * float(world)
+    active, starts_pos, _ = batch.begin(totals, present)
+
+    assert int(requests.status[0].item()) == ERROR
+    assert int(requests.status[1].item()) == RUNNING
+    assert int(requests.status[2].item()) == RUNNING
+    assert active.tolist() == [False, True, True, False]
+    assert starts_pos[:3].tolist() == [0, 126, 0]
+    assert meta.gdp.query_start_loc.tolist() == [0, 0, 6, 11, 11]
+    assert meta.gdp.state_slot_ids.tolist() == [-1, 3, 4, -1]
+    assert int(meta.gdp.num_seqs.item()) == 3
+    assert int(meta.gdp.num_tokens.item()) == 11
+    assert batch.token_ids_i64[:11].tolist() == tok1 + tok2
+    assert batch.token_ids_i64[11:].tolist() == [0] * (packed_tokens - 11)
+    assert meta.sparse_mqa.request_ids[:6].tolist() == [1] * 6
+    assert meta.sparse_mqa.request_ids[6:11].tolist() == [2] * 5
+    assert meta.sparse_mqa.request_ids[11:].tolist() == [-1] * (packed_tokens - 11)
+
+    expected_global = [126, 127, 128, 129, 130, 131, 0, 1, 2, 3, 4] + [-1] * (packed_tokens - 11)
+    assert meta.sparse_mqa.positions.tolist() == expected_global
+
+    expected_slots: list[int] = []
+    expected_cache_lens: list[int] = []
+    expected_local_pos: list[int] = []
+    for idx, gpos in enumerate(expected_global):
+        if gpos < 0:
+            expected_slots.append(-1)
+            expected_cache_lens.append(0)
+            expected_local_pos.append(-1)
+            continue
+        local_len = (gpos + 1) // world + (1 if ((gpos + 1) % world) > rank else 0)
+        expected_cache_lens.append(local_len)
+        expected_local_pos.append(local_len - 1)
+        if gpos % world != rank:
+            expected_slots.append(-1)
+        else:
+            local_p = gpos // world
+            page_col = local_p // PAGE_TOKENS
+            phys_page = 4 if (idx < 6 and page_col == 0) else (9 if idx < 6 else 6)
+            expected_slots.append(phys_page * PAGE_TOKENS + (local_p % PAGE_TOKENS))
+
+    assert meta.sparse_mqa.slots.tolist() == expected_slots
+    assert meta.sparse_mqa.cache_lengths.tolist() == expected_cache_lens
+    assert meta.sparse_mqa.local_positions is not None
+    assert meta.sparse_mqa.local_positions.tolist() == expected_local_pos
+    # Per-token page table populated for live lanes (page 0=4, page 1=9 for lane 1; page 0=6 for lane 2).
+    assert meta.sparse_mqa.token_page_table[0, :2].tolist() == [4, 9]
+    assert meta.sparse_mqa.token_page_table[6, 0].item() == 6
 
 
 def test_packed_batch_init_guards_and_mtp_vmm_dispatch_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -577,7 +726,7 @@ def test_packed_prefill_native_helios_catalog_validation_cpu(
 
 
 def test_packed_prefill_batch_validation_compaction_and_request_ids_cuda() -> None:
-    """Real CUDA _Mistral5Batch packed validation, source_starts compaction, request_ids=-1 tail, and skip-copy."""
+    """Real CUDA _Mistral5Batch packed validation, source_starts compaction, and request_ids=-1 tail."""
     device = _require_cuda()
     vocab, cap, rows, max_query, packed_tokens, blocks = 4096, 8, 4, 16, 32, 4
     pages_cap = torch.tensor([32], dtype=torch.int64, device=device)
@@ -606,7 +755,6 @@ def test_packed_prefill_batch_validation_compaction_and_request_ids_cuda() -> No
         pages=pages_cap,
         state_capacity=state_cap,
         max_query_tokens=max_query,
-        populate_token_page_table=True,
     )
 
     def _run_step(*, use_draft: bool = True):
@@ -770,32 +918,483 @@ def test_packed_prefill_batch_validation_compaction_and_request_ids_cuda() -> No
     assert meta.sparse_mqa.request_ids.tolist() == [-1] * packed_tokens
     assert meta.sparse_mqa.slots.tolist() == [-1] * packed_tokens
 
-    # 6) populate_token_page_table=False skips copying token_page_table while preserving page_table and request_ids.
-    batch_skip = _Mistral5Batch(
+
+def _synthetic_mistral5_config() -> Mistral5Config:
+    return Mistral5Config.from_dict(
+        {
+            "dim": 256,
+            "n_layers": 4,
+            "head_dim": 256,
+            "hidden_dim": 256,
+            "n_heads": 4,
+            "n_kv_heads": 1,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "vocab_size": 512,
+            "tied_embeddings": False,
+            "max_position_embeddings": 1024,
+            "nope": "nope",
+            "hybrid_layer_pattern": "M-*-",
+            "layer_naming_convention": "megatron",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": True,
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": {"activation": "softplus", "lower_bound": None},
+                "num_householder": 2,
+            },
+            "dsa": {
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "topk": 2048,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": 1e-6,
+                "sharing": "off,off,full,off",
+                "fp8_kv_cache": True,
+                "fp8_indexer": True,
+            },
+            "moe": {
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "num_expert_groups": 1,
+                "num_expert_groups_per_tok": 1,
+                "routed_scale": 1.0,
+                "expert_hidden_dim": 512,
+                "num_shared_experts": 1,
+                "expert_latent_dim": 256,
+                "expert_latent_rms_norm": True,
+                "shortcut_moe_pos1": True,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": True,
+                "router_bias_space": "score",
+                "route_every_n": 100,
+                "first_k_dense_replace": 100,
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "wide_embedding": False,
+                    "write_init_scale": 0.01,
+                    "retention": {"init": 0.999, "max_forget": 0.1},
+                }
+            },
+        }
+    )
+
+
+def _synthetic_mistral5_weights(cfg: Mistral5Config, device: torch.device, *, seed: int = 19) -> Mistral5Weights:
+    torch.manual_seed(seed)
+    dim = cfg.dim
+    hidden_dim = cfg.hidden_dim
+    num_res = cfg.wide_residual.num_residuals
+    g = cfg.gdp
+    n_heads = g.n_v_heads
+    q_dim = n_heads * g.qk_head_dim
+    k_dim = n_heads * g.num_householder * g.qk_head_dim
+    v_dim = n_heads * g.num_householder * g.v_head_dim
+    out_dim = n_heads * g.v_head_dim
+    beta_dim = n_heads * g.num_householder
+
+    def _wide() -> WideResidualWeights:
+        return WideResidualWeights(
+            read_logit=torch.zeros((num_res,), device=device, dtype=torch.float32),
+            write_logit=torch.zeros((num_res,), device=device, dtype=torch.float32),
+            retention_logit=torch.zeros((num_res,), device=device, dtype=torch.float32),
+        )
+
+    def _mlp(s: int) -> UngatedMLPWeights:
+        torch.manual_seed(s)
+        return UngatedMLPWeights(
+            w1=torch.randn((hidden_dim, dim), device=device, dtype=torch.bfloat16) * 0.04,
+            w2=torch.randn((dim, hidden_dim), device=device, dtype=torch.bfloat16) * 0.04,
+        )
+
+    blocks: list[BlockWeights] = []
+    for spec in cfg.blocks:
+        if spec.is_gdp:
+            torch.manual_seed(seed + spec.block_idx)
+            mixer: GDPWeights | SparseMQAWeights = GDPWeights(
+                wqkv_gate=torch.randn((q_dim + k_dim + v_dim + out_dim, dim), device=device, dtype=torch.bfloat16)
+                * 0.04,
+                w_decay_beta=torch.randn((n_heads + beta_dim, dim), device=device, dtype=torch.bfloat16) * 0.04,
+                wo=torch.randn((dim, out_dim), device=device, dtype=torch.bfloat16) * 0.04,
+                conv1d=torch.randn((q_dim + k_dim + v_dim, g.conv_kernel_size), device=device, dtype=torch.bfloat16)
+                * 0.08,
+                A_log=torch.full((n_heads,), -1.0, device=device, dtype=torch.float32),
+                dt_bias=torch.zeros((n_heads,), device=device, dtype=torch.float32),
+                o_norm=torch.ones((out_dim,), device=device, dtype=torch.bfloat16),
+                q_dim=q_dim,
+                k_dim=k_dim,
+                v_dim=v_dim,
+                output_dim=out_dim,
+                local_heads=n_heads,
+            )
+        else:
+            torch.manual_seed(seed + 100 + spec.block_idx)
+            q_size = cfg.n_heads * cfg.head_dim
+            kv_size = cfg.n_kv_heads * cfg.head_dim
+            indexer = DSAIndexerWeights(
+                q_input_norm_weight=torch.ones((dim,), device=device, dtype=torch.bfloat16),
+                q_input_norm_bias=torch.zeros((dim,), device=device, dtype=torch.bfloat16),
+                wq_b=torch.randn((cfg.dsa.n_heads * cfg.dsa.head_dim, dim), device=device, dtype=torch.bfloat16) * 0.04,
+                wk_weights_proj=torch.randn(
+                    (cfg.dsa.head_dim + cfg.dsa.n_heads, dim), device=device, dtype=torch.bfloat16
+                )
+                * 0.04,
+                k_norm_weight=torch.ones((cfg.dsa.head_dim,), device=device, dtype=torch.bfloat16),
+                k_norm_bias=torch.zeros((cfg.dsa.head_dim,), device=device, dtype=torch.bfloat16),
+                head_dim=cfg.dsa.head_dim,
+                n_heads=cfg.dsa.n_heads,
+            )
+            mixer = SparseMQAWeights(
+                qkv_proj=torch.randn((q_size + 2 * kv_size, dim), device=device, dtype=torch.bfloat16) * 0.04,
+                wo=torch.randn((dim, q_size), device=device, dtype=torch.bfloat16) * 0.04,
+                indexer=indexer,
+                q_size=q_size,
+                kv_size=kv_size,
+                local_q_heads=cfg.n_heads,
+            )
+        blocks.append(
+            BlockWeights(
+                spec=spec,
+                attention_norm=torch.ones((dim,), device=device, dtype=torch.bfloat16),
+                attention_connection=_wide(),
+                mixer=mixer,
+                ffn_norm=torch.ones((dim,), device=device, dtype=torch.bfloat16),
+                ffn_connection=_wide(),
+                ffn=_mlp(seed + 200 + spec.block_idx),
+            )
+        )
+
+    torch.manual_seed(seed + 300)
+    return Mistral5Weights(
+        config=cfg,
+        shard=TensorParallelShard(0, 1),
+        embedding=torch.randn((cfg.vocab_size, dim), device=device, dtype=torch.bfloat16) * 0.05,
+        readout_logit=torch.zeros((num_res,), device=device, dtype=torch.float32),
+        norm=torch.ones((dim,), device=device, dtype=torch.bfloat16),
+        lm_head=torch.randn((cfg.vocab_size, dim), device=device, dtype=torch.bfloat16) * 0.04,
+        blocks=tuple(blocks),
+        mtp=None,
+        allocated_bytes=0,
+    )
+
+
+def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float(F.cosine_similarity(a.float().reshape(1, -1), b.float().reshape(1, -1)).item())
+
+
+def test_packed_prefill_real_blocks_numerical_parity_cuda() -> None:
+    """Layer-2 CUDA parity: real PreparedGDP + PreparedSparseMQA packed B=4 prefill matches B=1 singletons."""
+    device = _require_cuda()
+    cfg = _synthetic_mistral5_config()
+    weights = _synthetic_mistral5_weights(cfg, device, seed=23)
+    gdp_idx = next(spec.block_idx for spec in cfg.blocks if spec.is_gdp)
+    mqa_idx = next(spec.block_idx for spec in cfg.blocks if spec.is_sparse_mqa)
+
+    rows, max_query, packed_tokens, cap, blocks = 4, 16, 64, 8, 4
+    state_slots, num_pages = 8, 16
+    pool_packed = Mistral5StatePool.for_model(cfg, slots=state_slots, pages=num_pages, device=device, include_mtp=False)
+    pool_solo = Mistral5StatePool.for_model(cfg, slots=state_slots, pages=num_pages, device=device, include_mtp=False)
+    pool_packed.clear_for_preparation()
+    pool_solo.clear_for_preparation()
+
+    shared_tpt = torch.zeros((packed_tokens, blocks), dtype=torch.int32, device=device)
+    meta_packed = Mistral5Metadata.allocate(
+        packed_tokens,
+        rows,
+        blocks,
+        device,
+        shared_page_table=False,
+        token_page_table=shared_tpt,
+        logit_rows=rows,
+    )
+    meta_solo = Mistral5Metadata.allocate(
+        packed_tokens,
+        1,
+        blocks,
+        device,
+        shared_page_table=True,
+        logit_rows=1,
+    )
+
+    requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=cap)
+    inputs = BatchInputs.allocate(packed_tokens, blocks, device, capacity=cap)
+    batch_packed = _Mistral5Batch(
         inputs,
         requests,
-        meta,
+        meta_packed,
         mode="prefill",
         shard=TensorParallelShard(0, 1),
-        pages=pages_cap,
-        state_capacity=state_cap,
+        pages=pool_packed.memory_capacity[1:],
+        state_capacity=pool_packed.memory_capacity[:1],
         max_query_tokens=max_query,
-        populate_token_page_table=False,
     )
-    meta.sparse_mqa.token_page_table.fill_(-77)
-    inputs.row_slot_ids[:rows].copy_(torch.tensor([2, -1, -1, -1], dtype=torch.int32, device=device))
-    inputs.row_generations[:rows].copy_(torch.tensor([3, 0, 0, 0], dtype=torch.int64, device=device))
-    inputs.live_rows[0] = 1
-    inputs.query_lengths[:rows].copy_(torch.tensor([7, 0, 0, 0], dtype=torch.int32, device=device))
-    inputs.token_ids[:7].copy_(torch.tensor(tok_lane1, dtype=torch.int64, device=device))
-    v_skip, p_skip = batch_skip.validate(draft_tables=draft_tables)
-    act_skip, _, _ = batch_skip.begin(v_skip, p_skip)
-    torch.cuda.synchronize()
-    assert act_skip.tolist() == [True, False, False, False]
-    assert (meta.sparse_mqa.token_page_table == -77).all()
-    assert meta.sparse_mqa.page_table[0, 0].item() == 7
-    assert meta.sparse_mqa.request_ids[:7].tolist() == [0] * 7
-    assert meta.sparse_mqa.request_ids[7:].tolist() == [-1] * (packed_tokens - 7)
+
+    dec_packed: PreparedMistral5Decoder | None = None
+    dec_solo: PreparedMistral5Decoder | None = None
+    try:
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            device=device,
+            checkpoint="test-packed-prefill-parity",
+            workload_schema="mistral5-hybrid-tp-v1",
+            numerical_policy="default",
+        ) as session:
+            ws = DecoderWorkspaces.create(device, stream_overlap=False)
+            session.register_scratch(ws.main)
+            shared_scratch = DecoderScratch.allocate(
+                packed_tokens,
+                cfg,
+                device,
+                logit_rows=rows,
+                allocate_mxfp8=False,
+            )
+            dec_packed = PreparedMistral5Decoder(
+                weights,
+                pool_packed,
+                meta_packed,
+                mode="prefill",
+                session=session,
+                workspace=ws.main,
+                moe_workspace=ws.main,
+                scratch=shared_scratch.rows(packed_tokens, logit_rows=rows),
+                name="t.packed.b4",
+                stream_overlap=False,
+                indexer_supertile_k=0,
+            )
+            dec_solo = PreparedMistral5Decoder(
+                weights,
+                pool_solo,
+                meta_solo,
+                mode="prefill",
+                session=session,
+                workspace=ws.main,
+                moe_workspace=ws.main,
+                scratch=shared_scratch.rows(packed_tokens, logit_rows=1),
+                name="t.solo.b1",
+                stream_overlap=False,
+            )
+            session.tune(show_progress=False)
+            session.freeze()
+
+            # Step 0: Pre-populate continuing lane 1 (state_row=3, page=2) identically in both pools via B=1 prefix.
+            lane1_prefix = [11, 22, 33, 44, 55, 66, 77, 88, 99, 110]
+            lane1_cont = [121, 132, 143, 154, 165, 176, 187, 198, 209, 220, 231]
+            lane2_fresh = [17, 29, 41, 53, 65, 79, 91, 103, 115, 127, 139, 151, 163]
+            lane0_valid = [5, 7, 9, 13, 15, 19]
+            lane0_bad = [5, cfg.vocab_size + 7, 9, 13, 15, 19]
+
+            meta_solo.populate_single_sequence(lane1_prefix, start_pos=0, state_slot=3, page_ids=[2])
+            dec_solo()
+            torch.cuda.synchronize(device)
+
+            pool_packed.backing.copy_(pool_solo.backing)
+            for plane_name, solo_plane in pool_solo.pages.items():
+                pool_packed.pages[plane_name].copy_(solo_plane)
+
+            # Seed sentinel non-zero values into rejected lane 0 (state 2, page 1) and inactive lane 3 (state 5, page 5).
+            gdp_packed = pool_packed.gdp(gdp_idx)
+            mqa_packed = pool_packed.sparse_mqa(mqa_idx)
+            gdp_solo = pool_solo.gdp(gdp_idx)
+            mqa_solo = pool_solo.sparse_mqa(mqa_idx)
+
+            for s_row, p_id, val_c, val_r, byte_v in ((2, 1, 1.25, 0.75, 42), (5, 5, -0.75, 1.5, 67)):
+                gdp_packed.conv_state[s_row].fill_(val_c)
+                gdp_packed.recurrent_state[s_row].fill_(val_r)
+                mqa_packed.key_cache[p_id].view(torch.uint8).fill_(byte_v)
+                mqa_packed.value_cache[p_id].view(torch.uint8).fill_(byte_v + 1)
+                assert mqa_packed.key_scales is not None and mqa_packed.value_scales is not None
+                mqa_packed.key_scales[p_id].fill_(0.5)
+                mqa_packed.value_scales[p_id].fill_(0.25)
+                assert mqa_packed.index_k_cache is not None
+                mqa_packed.index_k_cache[p_id].fill_(byte_v + 2)
+
+            guard_snapshots = {
+                s_row: (
+                    gdp_packed.conv_state[s_row].clone(),
+                    gdp_packed.recurrent_state[s_row].clone(),
+                    mqa_packed.key_cache[p_id].view(torch.uint8).clone(),
+                    mqa_packed.value_cache[p_id].view(torch.uint8).clone(),
+                    mqa_packed.key_scales[p_id].clone(),
+                    mqa_packed.value_scales[p_id].clone(),
+                    mqa_packed.index_k_cache[p_id].clone(),
+                )
+                for s_row, p_id in ((2, 1), (5, 5))
+            }
+            null_conv_before = gdp_packed.conv_state[0].clone()
+            null_rec_before = gdp_packed.recurrent_state[0].clone()
+
+            # Step 1: Run packed B=4 prefill through real _Mistral5Batch + real 2-block PreparedMistral5Decoder.
+            requests.admit(
+                0,
+                RequestAdmission(generation=1, seed=1, max_new_tokens=4, temperature=1.0, top_k=1, top_p=1.0),
+                lane0_valid,
+                consumed_tokens=0,
+            )
+            requests.admit(
+                1,
+                RequestAdmission(generation=2, seed=2, max_new_tokens=4, temperature=1.0, top_k=1, top_p=1.0),
+                lane1_prefix + lane1_cont,
+                consumed_tokens=len(lane1_prefix),
+            )
+            requests.admit(
+                2,
+                RequestAdmission(generation=3, seed=3, max_new_tokens=4, temperature=1.0, top_k=1, top_p=1.0),
+                lane2_fresh,
+                consumed_tokens=0,
+            )
+            inputs.request_state_rows[0, 0] = 2
+            inputs.request_state_rows[1, 0] = 3
+            inputs.request_state_rows[2, 0] = 4
+            inputs.page_tables[0, 0] = 1
+            inputs.page_tables[1, 0] = 2
+            inputs.page_tables[2, 0] = 3
+            inputs.row_slot_ids[:rows].copy_(torch.tensor([0, 1, 2, -1], dtype=torch.int32, device=device))
+            inputs.row_generations[:rows].copy_(torch.tensor([1, 2, 3, 0], dtype=torch.int64, device=device))
+            inputs.live_rows[0] = 3
+            inputs.query_lengths[:rows].copy_(
+                torch.tensor([len(lane0_bad), len(lane1_cont), len(lane2_fresh), 0], dtype=torch.int32, device=device)
+            )
+            inputs.token_ids[: len(lane0_bad) + len(lane1_cont) + len(lane2_fresh)].copy_(
+                torch.tensor(lane0_bad + lane1_cont + lane2_fresh, dtype=torch.int64, device=device)
+            )
+
+            val_in, present = batch_packed.validate(draft_tables=None)
+            active, _, _ = batch_packed.begin(val_in, present)
+            packed_logits, packed_hidden = dec_packed()
+            assert packed_logits is not None
+            packed_logits = packed_logits.clone()
+            packed_hidden = packed_hidden.clone()
+            torch.cuda.synchronize(device)
+
+            assert active.tolist() == [False, True, True, False]
+            assert int(requests.status[0].item()) == ERROR
+            assert int(meta_packed.gdp.num_seqs.item()) == 3
+            assert meta_packed.gdp.state_slot_ids.tolist() == [-1, 3, 4, -1]
+            assert meta_packed.gdp.query_start_loc.tolist() == [0, 0, 11, 24, 24]
+            assert meta_packed.sparse_mqa.request_ids[:11].tolist() == [1] * 11
+            assert meta_packed.sparse_mqa.request_ids[11:24].tolist() == [2] * 13
+            assert meta_packed.sparse_mqa.request_ids[24:].tolist() == [-1] * (packed_tokens - 24)
+
+            # Step 2: Run independent B=1 singleton prefills on pool_solo for lane 1 (continuing) and lane 2 (fresh).
+            meta_solo.populate_single_sequence(lane1_cont, start_pos=len(lane1_prefix), state_slot=3, page_ids=[2])
+            solo1_logits, solo1_hidden = dec_solo()
+            assert solo1_logits is not None
+            solo1_logits = solo1_logits.clone()
+            solo1_hidden = solo1_hidden[: len(lane1_cont)].clone()
+
+            meta_solo.populate_single_sequence(lane2_fresh, start_pos=0, state_slot=4, page_ids=[3])
+            solo2_logits, solo2_hidden = dec_solo()
+            assert solo2_logits is not None
+            solo2_logits = solo2_logits.clone()
+            solo2_hidden = solo2_hidden[: len(lane2_fresh)].clone()
+            torch.cuda.synchronize(device)
+
+            # Step 3: Strict numerical parity across hidden states, logits, GDP states, and Sparse MQA FP8 KV/index caches.
+            for lane_label, p_hid, s_hid, p_log, s_log, s_row, p_id, live_kv in (
+                (
+                    "continuing_lane1",
+                    packed_hidden[:11],
+                    solo1_hidden,
+                    packed_logits[1],
+                    solo1_logits[0],
+                    3,
+                    2,
+                    len(lane1_prefix) + len(lane1_cont),
+                ),
+                (
+                    "fresh_lane2",
+                    packed_hidden[11:24],
+                    solo2_hidden,
+                    packed_logits[2],
+                    solo2_logits[0],
+                    4,
+                    3,
+                    len(lane2_fresh),
+                ),
+            ):
+                assert torch.isfinite(p_hid).all() and float(p_hid.abs().max().item()) > 0.0, lane_label
+                assert torch.isfinite(p_log).all() and float(p_log.abs().max().item()) > 0.0, lane_label
+                assert _cosine(p_hid, s_hid) > 0.999, lane_label
+                torch.testing.assert_close(p_hid, s_hid, atol=3e-2, rtol=3e-2)
+                assert _cosine(p_log, s_log) > 0.999, lane_label
+                torch.testing.assert_close(p_log, s_log, atol=5e-2, rtol=5e-2)
+
+                assert _cosine(gdp_packed.recurrent_state[s_row], gdp_solo.recurrent_state[s_row]) > 0.9995, lane_label
+                torch.testing.assert_close(
+                    gdp_packed.recurrent_state[s_row], gdp_solo.recurrent_state[s_row], atol=2e-2, rtol=2e-2
+                )
+                assert _cosine(gdp_packed.conv_state[s_row], gdp_solo.conv_state[s_row]) > 0.9995, lane_label
+                torch.testing.assert_close(
+                    gdp_packed.conv_state[s_row], gdp_solo.conv_state[s_row], atol=2e-2, rtol=2e-2
+                )
+
+                assert mqa_packed.key_scales is not None and mqa_solo.key_scales is not None
+                assert mqa_packed.value_scales is not None and mqa_solo.value_scales is not None
+                assert mqa_packed.index_k_cache is not None and mqa_solo.index_k_cache is not None
+                pk_deq = (
+                    mqa_packed.key_cache[p_id, :live_kv].float().view(live_kv, cfg.n_kv_heads, 2, 128)
+                    * mqa_packed.key_scales[p_id, :live_kv].unsqueeze(-1)
+                ).reshape(live_kv, -1)
+                sk_deq = (
+                    mqa_solo.key_cache[p_id, :live_kv].float().view(live_kv, cfg.n_kv_heads, 2, 128)
+                    * mqa_solo.key_scales[p_id, :live_kv].unsqueeze(-1)
+                ).reshape(live_kv, -1)
+                pv_deq = (
+                    mqa_packed.value_cache[p_id, :live_kv].float().view(live_kv, cfg.n_kv_heads, 2, 128)
+                    * mqa_packed.value_scales[p_id, :live_kv].unsqueeze(-1)
+                ).reshape(live_kv, -1)
+                sv_deq = (
+                    mqa_solo.value_cache[p_id, :live_kv].float().view(live_kv, cfg.n_kv_heads, 2, 128)
+                    * mqa_solo.value_scales[p_id, :live_kv].unsqueeze(-1)
+                ).reshape(live_kv, -1)
+                assert _cosine(pk_deq, sk_deq) > 0.999, lane_label
+                torch.testing.assert_close(pk_deq, sk_deq, atol=5e-2, rtol=5e-2)
+                assert _cosine(pv_deq, sv_deq) > 0.999, lane_label
+                torch.testing.assert_close(pv_deq, sv_deq, atol=5e-2, rtol=5e-2)
+                # Planar FP8 DSA index_k cache: [64 * 128] FP8 bytes + [64] FP32 scales.
+                idx_bytes = PAGE_TOKENS * cfg.dsa.head_dim
+                pk_fp8 = mqa_packed.index_k_cache[p_id, :idx_bytes].view(torch.float8_e4m3fn).view(PAGE_TOKENS, -1)
+                sk_fp8 = mqa_solo.index_k_cache[p_id, :idx_bytes].view(torch.float8_e4m3fn).view(PAGE_TOKENS, -1)
+                pk_sc = mqa_packed.index_k_cache[p_id, idx_bytes:].view(torch.float32)
+                sk_sc = mqa_solo.index_k_cache[p_id, idx_bytes:].view(torch.float32)
+                pidx_deq = pk_fp8[:live_kv].float() * pk_sc[:live_kv, None]
+                sidx_deq = sk_fp8[:live_kv].float() * sk_sc[:live_kv, None]
+                assert _cosine(pidx_deq, sidx_deq) > 0.999, lane_label
+                torch.testing.assert_close(pidx_deq, sidx_deq, atol=5e-2, rtol=5e-2)
+
+            # Step 4: Bit-exact zero mutation on rejected lane 0, inactive lane 3, and reserved null slot 0.
+            for s_row, p_id in ((2, 1), (5, 5)):
+                exp_c, exp_r, exp_k, exp_v, exp_ks, exp_vs, exp_idx = guard_snapshots[s_row]
+                assert torch.equal(gdp_packed.conv_state[s_row], exp_c)
+                assert torch.equal(gdp_packed.recurrent_state[s_row], exp_r)
+                assert torch.equal(mqa_packed.key_cache[p_id].view(torch.uint8), exp_k)
+                assert torch.equal(mqa_packed.value_cache[p_id].view(torch.uint8), exp_v)
+                assert torch.equal(mqa_packed.key_scales[p_id], exp_ks)
+                assert torch.equal(mqa_packed.value_scales[p_id], exp_vs)
+                assert torch.equal(mqa_packed.index_k_cache[p_id], exp_idx)
+            assert torch.equal(gdp_packed.conv_state[0], null_conv_before)
+            assert torch.equal(gdp_packed.recurrent_state[0], null_rec_before)
+    finally:
+        if dec_packed is not None:
+            dec_packed.close()
+        if dec_solo is not None:
+            dec_solo.close()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
 
 def test_packed_prefill_generation_and_absorb_packed_cudagraph_cuda() -> None:

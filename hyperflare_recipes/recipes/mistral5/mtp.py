@@ -2980,7 +2980,22 @@ class PreparedMistral5MTP:
         self._init_rollout_cache: dict[tuple[int, int, int], object] = {}
         self._advance_rollout_cache: dict[tuple[int, int, bool], object] = {}
         self._pack_absorb_cache: dict[tuple[int, int, int, int], object] = {}
-        self._pack_absorb_packed_cache: dict[tuple[int, int, int, int], object] = {}
+        self._pack_absorb_packed_cache: dict[
+            tuple[
+                int,
+                int,
+                int,
+                int,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+                torch.dtype,
+            ],
+            object,
+        ] = {}
         # Pre-warm canonical rollout kernels immediately so CUDA graph capture never compiles.
         if not self.is_local:
             for cap, lane in self._decode_lanes.items():
