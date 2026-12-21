@@ -140,6 +140,8 @@
   delivery, share the offset-zero prefill `DecoderScratch` and one packed
   `token_page_table`, and isolate prompt state from speculative verification,
   `ConvSpeculativeState` rollback, and MTP draft rollout. `--mixed-prefill` is
+  incompatible with `--enable-offload`, `--mtp-local-window`, and `GlobalKVTap`
+  `--mtp-overlay`. `--mixed-prefill` is
   live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
   Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
   and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.

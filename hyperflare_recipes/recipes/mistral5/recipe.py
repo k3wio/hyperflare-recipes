@@ -675,6 +675,14 @@ class Mistral5Parameters(RecipeParameters):
                 )
         if self.packed_prefill.enabled and self.localspark.mtp_local_window is not None:
             raise UsageError("--packed-prefill is not supported with --mtp-local-window")
+        if self.mixed_prefill.enabled:
+            if self.localspark.mtp_local_window is not None:
+                raise UsageError("--mixed-prefill cannot accompany --mtp-local-window")
+            if (
+                self.localspark.mtp_overlay is not None
+                and _overlay_has_global_kv_tap(self.localspark.mtp_overlay)
+            ):
+                raise UsageError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)

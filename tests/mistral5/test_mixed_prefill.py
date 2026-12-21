@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -247,6 +248,65 @@ def test_mixed_prefill_defaults_off_and_bounded_catalog_policy() -> None:
     shapes_zero = normalized.mixed_prefill.shapes(8, 4096, spec_zero)
     assert shapes_zero == normalized.mixed_prefill.shapes(8, 4096, None)
     assert all((not en) and w == 1 for en, _, w, _ in shapes_zero)
+
+
+def _write_minimal_overlay(path: Path, keys: tuple[str, ...]) -> Path:
+    header: dict[str, object] = {}
+    offset = 0
+    for key in keys:
+        header[key] = {"dtype": "BF16", "shape": [2], "data_offsets": [offset, offset + 4]}
+        offset += 4
+    raw_header = json.dumps(header).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(raw_header)) + raw_header + bytes(offset))
+    return path
+
+
+def test_mixed_prefill_rejects_localspark_local_window_and_global_kv_tap_cpu(tmp_path: Path) -> None:
+    """--mixed-prefill fails closed on --mtp-local-window and GlobalKVTap --mtp-overlay."""
+    from hyperflare_recipes.recipes.mistral5.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.mistral5.recipe import LocalSparkParameters
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    ctx = ParameterContext(checkpoint=RECIPE.checkpoints[0], world_size=1, gpus=(_test_gpu(),))
+
+    # 1. --mixed-prefill + --mtp-local-window rejected by both CLI validation and PreparationConfig.
+    p_local = replace(
+        RECIPE.parameters,
+        mixed_prefill=MixedPrefillParameters(enabled=True),
+        localspark=LocalSparkParameters(mtp_local_window=64),
+    )
+    with pytest.raises(UsageError, match="--mixed-prefill cannot accompany --mtp-local-window"):
+        p_local.validate(ctx)
+    with pytest.raises(ValueError, match="--mixed-prefill cannot accompany --mtp-local-window"):
+        PreparationConfig(parameters=p_local, devices=(0,))
+
+    # 2. --mixed-prefill + GlobalKVTap --mtp-overlay rejected by both CLI validation and PreparationConfig.
+    gkv_overlay = _write_minimal_overlay(
+        tmp_path / "gkv.safetensors",
+        ("mtp_norm.weight", "mtp_layers.0.global_kv_tap.in_norm.weight"),
+    )
+    p_gkv = replace(
+        RECIPE.parameters,
+        mixed_prefill=MixedPrefillParameters(enabled=True),
+        localspark=LocalSparkParameters(mtp_overlay=str(gkv_overlay)),
+    )
+    with pytest.raises(UsageError, match="--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap"):
+        p_gkv.validate(ctx)
+    with pytest.raises(ValueError, match="--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap"):
+        PreparationConfig(parameters=p_gkv, devices=(0,))
+
+    # 3. Weight-only --mtp-overlay (no GlobalKVTap keys) remains compatible with --mixed-prefill.
+    plain_overlay = _write_minimal_overlay(tmp_path / "plain_mtp.safetensors", ("mtp_norm.weight",))
+    p_plain = replace(
+        RECIPE.parameters,
+        mixed_prefill=MixedPrefillParameters(enabled=True),
+        localspark=LocalSparkParameters(mtp_overlay=str(plain_overlay)),
+    )
+    p_plain.validate(ctx)
+    cfg_plain = PreparationConfig(parameters=p_plain, devices=(0,))
+    assert cfg_plain.mixed_prefill is True
+    assert cfg_plain.mtp_overlay == str(plain_overlay)
 
 
 @pytest.mark.parametrize("mixed", [False, True])

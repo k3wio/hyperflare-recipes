@@ -683,6 +683,11 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError(f"--mtp-local-window must be an integer >= 16, got {self.mtp_local_window!r}")
         if self.packed_prefill and self.mtp_local_window is not None:
             raise ValueError("--packed-prefill is not supported with --mtp-local-window")
+        if self.mixed_prefill:
+            if self.mtp_local_window is not None:
+                raise ValueError("--mixed-prefill cannot accompany --mtp-local-window")
+            if self.mtp_overlay is not None and _overlay_has_global_kv_tap(self.mtp_overlay):
+                raise ValueError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
         if self.mtp and max(self.speculative_widths) > 8:
             raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
