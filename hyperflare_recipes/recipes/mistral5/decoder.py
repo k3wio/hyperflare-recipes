@@ -615,7 +615,7 @@ def decoder_needs_tiered_prefill_acc(
     """Return True when offloaded MoE blocks will enter bound tiled prefill for ``tokens``."""
     if not decoder_weights_have_tiered_moe(weights):
         return False
-    if mode in ("prefill", "mixed"):
+    if mode == "prefill":
         return True
     for block in weights.blocks:
         if (

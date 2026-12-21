@@ -125,6 +125,45 @@ class MixedPromptMTPScratch:
         return (self.shifted_tokens, self.shifted_hidden, self.prompt_previous, self.decode_previous)
 
 
+def _prepare_pack_prompt_mtp(
+    *,
+    final_hidden: torch.Tensor,
+    prompt_indices: torch.Tensor,
+    prompt_token_ids: torch.Tensor,
+    prompt_positions: torch.Tensor,
+    prompt_mtp_scratch: MixedPromptMTPScratch,
+    tokens: int,
+    prefill: int,
+    dim: int,
+) -> tuple[object, dict[str, object]]:
+    """Precompile the zero-alloc prompt shifted-MTP staging Triton kernel."""
+    block_d = triton.next_power_of_2(dim)
+    opts: dict[str, object] = dict(
+        final_hidden_stride=int(final_hidden.stride(0)),
+        dst_hidden_stride=int(prompt_mtp_scratch.shifted_hidden.stride(0)),
+        PACKED_TOKENS=tokens,
+        PROMPT_TOKENS=prefill,
+        DIM=dim,
+        BLOCK_D=block_d,
+        num_warps=_num_warps_for_block(block_d),
+    )
+    prog = prepare_triton(
+        _pack_prompt_shifted_mtp_kernel,
+        (
+            final_hidden,
+            prompt_indices,
+            prompt_token_ids[:prefill],
+            prompt_mtp_scratch.prompt_previous,
+            prompt_positions,
+            prompt_mtp_scratch.shifted_tokens[:prefill],
+            prompt_mtp_scratch.shifted_hidden[:prefill],
+        ),
+        (prefill, 1, 1),
+        **opts,
+    ).compiled
+    return prog, opts
+
+
 def _allocate_role_inputs(inputs, *, rows: int, tokens: int):
     """Allocate fixed-address role-scoped ``BatchInputs`` sharing request tables."""
     device = inputs.token_ids.device
@@ -866,31 +905,16 @@ class PreparedMixedW1Round:
         self._pack_opts: dict[str, object] | None = None
         if spec_ctx is not None:
             assert prompt_mtp_scratch is not None
-            dim = core.weights.config.dim
-            block_d = triton.next_power_of_2(dim)
-            self._pack_opts = dict(
-                final_hidden_stride=int(core.mixed_decoder.scratch.final_hidden.stride(0)),
-                dst_hidden_stride=int(prompt_mtp_scratch.shifted_hidden.stride(0)),
-                PACKED_TOKENS=core.tokens,
-                PROMPT_TOKENS=core.prefill,
-                DIM=dim,
-                BLOCK_D=block_d,
-                num_warps=_num_warps_for_block(block_d),
+            self._pack_prog, self._pack_opts = _prepare_pack_prompt_mtp(
+                final_hidden=core.mixed_decoder.scratch.final_hidden,
+                prompt_indices=core.packing.prompt_indices,
+                prompt_token_ids=core.prompt_inputs.token_ids,
+                prompt_positions=core.prompt_token_state.positions,
+                prompt_mtp_scratch=prompt_mtp_scratch,
+                tokens=core.tokens,
+                prefill=core.prefill,
+                dim=core.weights.config.dim,
             )
-            self._pack_prog = prepare_triton(
-                _pack_prompt_shifted_mtp_kernel,
-                (
-                    core.mixed_decoder.scratch.final_hidden,
-                    core.packing.prompt_indices,
-                    core.prompt_inputs.token_ids[: core.prefill],
-                    prompt_mtp_scratch.prompt_previous,
-                    core.prompt_token_state.positions,
-                    prompt_mtp_scratch.shifted_tokens[: core.prefill],
-                    prompt_mtp_scratch.shifted_hidden[: core.prefill],
-                ),
-                (core.prefill, 1, 1),
-                **self._pack_opts,
-            ).compiled
 
     def close(self) -> None:
         pass
@@ -1290,32 +1314,16 @@ class PreparedMixedSpeculativeRound:
             self.verify_op.functional(session=ctx.session)
             self.commit_op.functional(session=ctx.session)
 
-        # Precompile zero-alloc prompt shifted-MTP staging kernel.
-        dim = cfg.dim
-        block_d = triton.next_power_of_2(dim)
-        self._pack_opts = dict(
-            final_hidden_stride=int(self.mixed_decoder.scratch.final_hidden.stride(0)),
-            dst_hidden_stride=int(prompt_mtp_scratch.shifted_hidden.stride(0)),
-            PACKED_TOKENS=self.tokens,
-            PROMPT_TOKENS=self.prefill,
-            DIM=dim,
-            BLOCK_D=block_d,
-            num_warps=_num_warps_for_block(block_d),
+        self._pack_prog, self._pack_opts = _prepare_pack_prompt_mtp(
+            final_hidden=self.mixed_decoder.scratch.final_hidden,
+            prompt_indices=self.packing.prompt_indices,
+            prompt_token_ids=self.prompt_inputs.token_ids,
+            prompt_positions=self.prompt_token_state.positions,
+            prompt_mtp_scratch=prompt_mtp_scratch,
+            tokens=self.tokens,
+            prefill=self.prefill,
+            dim=cfg.dim,
         )
-        self._pack_prog = prepare_triton(
-            _pack_prompt_shifted_mtp_kernel,
-            (
-                self.mixed_decoder.scratch.final_hidden,
-                self.packing.prompt_indices,
-                self.prompt_inputs.token_ids[: self.prefill],
-                prompt_mtp_scratch.prompt_previous,
-                self.prompt_token_state.positions,
-                prompt_mtp_scratch.shifted_tokens[: self.prefill],
-                prompt_mtp_scratch.shifted_hidden[: self.prefill],
-            ),
-            (self.prefill, 1, 1),
-            **self._pack_opts,
-        ).compiled
 
     def close(self) -> None:
         pass

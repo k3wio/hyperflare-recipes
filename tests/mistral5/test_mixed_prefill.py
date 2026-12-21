@@ -24,6 +24,7 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.mistral5 import contract, frontend
 from hyperflare_recipes.recipes.mistral5.attention import SparseMQAMetadata
 from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
+from hyperflare_recipes.recipes.mistral5.dcp import ContextShards
 from hyperflare_recipes.recipes.mistral5.decoder import DecoderScratch, Mistral5Metadata
 from hyperflare_recipes.recipes.mistral5.gdp import (
     GDPMetadata,
@@ -952,6 +953,181 @@ def test_populate_mixed_metadata_isolation_and_padded_request_ids(width: int, sc
             int(decode_candidates[r, 0].item()) for r in range(batch) if bool(decode_active[r].item())
         ]
         assert decode_inputs.token_ids[:live_decode].tolist() == expected_d_toks
+
+
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("scenario", ["mixed_row1", "decode_only"])
+def test_populate_mixed_metadata_dcp_interleaved_shards_cpu(width: int, scenario: str) -> None:
+    """Exercise DCP ``shards`` packing in ``populate_mixed_metadata`` across both ranks of world=2."""
+    world = 2
+    batch, prefill, blocks, capacity = 4, 32, 4, 4
+    tokens = mixed_token_capacity(batch, width, prefill)
+    sample_rows = mixed_sample_rows(batch, width)
+    page_tokens = PAGE_TOKENS * world  # 128 global tokens per logical page at TP2 DCP
+
+    if scenario == "mixed_row1":
+        prefill_row, live_rows = 1, 4
+        slot_perm = [2, 0, 3, 1]
+    else:
+        prefill_row, live_rows = -1, 3
+        slot_perm = [2, 3, 1, -1]
+
+    # Positions intentionally exercise:
+    # - pos=0 on row 0 (rank 1 owns 0 tokens yet -> cache_lengths=0, local_positions=-1)
+    # - DCP logical page boundary 128 (page_col 0 -> 1) on prompt row 1 (124..132) and decode row 2 (127..130)
+    prompt_len = 9
+    row_consumed = {0: 0, 1: 124, 2: 127, 3: 5}
+    row_lengths = {
+        r: (prompt_len if r == prefill_row else (1 if width == 1 else (width if r != 3 else 2)))
+        for r in range(live_rows)
+    }
+
+    per_rank_owned: list[torch.Tensor] = []
+    expected_total_live = sum(row_lengths.values())
+    assert expected_total_live < tokens
+
+    for rank in range(world):
+        shards = ContextShards.on(rank, world, "cpu")
+        assert shards.page_tokens == page_tokens
+
+        inputs = _make_cpu_inputs(tokens=tokens, blocks=blocks, capacity=capacity, steering=True)
+        prompt_inputs = _make_role_inputs(inputs, rows=1, tokens=prefill)
+        decode_inputs = _make_role_inputs(inputs, rows=batch, tokens=batch * width)
+        requests = _make_cpu_requests(capacity=capacity, vocab_size=1024)
+
+        for s in range(capacity):
+            inputs.request_state_rows[s, 0] = s + 1
+            inputs.page_tables[s] = torch.tensor([10 + s * 4 + b for b in range(blocks)], dtype=torch.int32)
+
+        inputs.live_rows.fill_(live_rows)
+        inputs.prefill_row.fill_(prefill_row)
+        inputs.row_slot_ids.copy_(torch.tensor(slot_perm, dtype=torch.int32))
+        inputs.row_generations.fill_(1)
+        inputs.steering_scales.copy_(torch.tensor([0.2, 0.4, 0.6, 0.8], dtype=torch.float32))
+
+        for r in range(live_rows):
+            s = slot_perm[r]
+            inputs.query_lengths[r] = row_lengths[r]
+            requests.consumed_tokens[s] = row_consumed[r]
+            requests.pending_token[s] = -1 if r == prefill_row else (400 + s)
+        inputs.token_ids.copy_(torch.arange(tokens, dtype=torch.int64) + 100)
+
+        val_in, _, p_row, present = split_and_validate_mixed_submission(
+            inputs,
+            requests,
+            prompt_inputs,
+            decode_inputs,
+            batch=batch,
+            width=width,
+            prefill=prefill,
+            pages=torch.tensor([64], dtype=torch.int64),
+            page_tokens=shards.page_tokens,
+        )
+        assert float(val_in[0, :capacity].sum().item()) == 0.0
+
+        prompt_active = present.reshape(1)
+        prompt_safe = prompt_inputs.row_slot_ids[:1].long().clamp(0, capacity - 1)
+        prompt_before = requests.consumed_tokens[prompt_safe]
+        decode_slots = decode_inputs.row_slot_ids[:batch].long()
+        decode_active = (torch.arange(batch) < decode_inputs.live_rows) & (decode_slots >= 0)
+        decode_safe = decode_slots.clamp(0, capacity - 1)
+        decode_before = requests.consumed_tokens[decode_safe]
+        decode_limits = decode_inputs.query_lengths[:batch]
+        decode_candidates = torch.arange(batch * width, dtype=torch.int64).view(batch, width) + 700
+
+        mixed_meta = Mistral5Metadata.allocate(
+            tokens,
+            batch,
+            blocks,
+            "cpu",
+            shared_page_table=False,
+            use_local_positions=True,
+            logit_rows=sample_rows,
+            steering=True,
+        )
+        prompt_gdp = GDPMetadata.allocate(1, "cpu")
+        decode_gdp = GDPMetadata.allocate(batch, "cpu")
+        packing = MixedGDPPacking.allocate(prefill, batch * width, tokens, "cpu")
+
+        populate_mixed_metadata(
+            mixed_meta,
+            prompt_gdp,
+            decode_gdp,
+            packing,
+            inputs=inputs,
+            prompt_inputs=prompt_inputs,
+            decode_inputs=decode_inputs,
+            prompt_active=prompt_active,
+            prompt_before=prompt_before,
+            prompt_safe=prompt_safe,
+            decode_active=decode_active,
+            decode_before=decode_before,
+            decode_safe=decode_safe,
+            decode_limits=decode_limits,
+            decode_candidates=decode_candidates,
+            p_row=p_row,
+            batch=batch,
+            width=width,
+            prefill=prefill,
+            shards=shards,
+        )
+
+        mqa = mixed_meta.sparse_mqa
+        assert mqa.local_positions is not None
+        assert int(mixed_meta.gdp.num_tokens.item()) == expected_total_live
+
+        # Verify every live token's interleaved slot, local cache length, local position, and page table.
+        t = 0
+        for r in range(live_rows):
+            s = slot_perm[r]
+            for within in range(row_lengths[r]):
+                gpos = row_consumed[r] + within
+                expected_local_len = (gpos + 1) // world + (1 if ((gpos + 1) % world) > rank else 0)
+                if gpos % world == rank:
+                    local_idx = gpos // world
+                    pcol = local_idx // PAGE_TOKENS
+                    phys = int(inputs.page_tables[s, pcol].item())
+                    expected_slot = phys * PAGE_TOKENS + (local_idx % PAGE_TOKENS)
+                else:
+                    expected_slot = -1
+
+                assert int(mqa.request_ids[t].item()) == r
+                assert int(mqa.positions[t].item()) == gpos
+                assert int(mqa.slots[t].item()) == expected_slot
+                assert int(mqa.cache_lengths[t].item()) == expected_local_len
+                assert int(mqa.local_positions[t].item()) == expected_local_len - 1
+                assert torch.equal(mqa.token_page_table[t], inputs.page_tables[s])
+                t += 1
+
+        # Rank 1 at gpos=0 owns 0 local tokens yet, so local_positions[0] must be -1.
+        if rank == 1:
+            assert int(mqa.positions[0].item()) == 0
+            assert int(mqa.slots[0].item()) == -1
+            assert int(mqa.cache_lengths[0].item()) == 0
+            assert int(mqa.local_positions[0].item()) == -1
+
+        # Padded tail must strictly carry sentinel values.
+        assert (mqa.request_ids[expected_total_live:] == -1).all()
+        assert (mqa.positions[expected_total_live:] == -1).all()
+        assert (mqa.slots[expected_total_live:] == -1).all()
+        assert (mqa.cache_lengths[expected_total_live:] == 0).all()
+        assert (mqa.local_positions[expected_total_live:] == -1).all()
+        assert (mixed_meta.steering_scale[expected_total_live:] == 0.0).all()
+
+        # Prompt row isolation in decode_gdp remains intact under DCP.
+        if prefill_row >= 0:
+            assert int(decode_gdp.state_slot_ids[prefill_row].item()) == -1
+            assert int(prompt_gdp.num_tokens.item()) == prompt_len
+        else:
+            assert int(prompt_gdp.num_seqs.item()) == 0
+            assert int(prompt_gdp.num_tokens.item()) == 0
+
+        per_rank_owned.append(mqa.slots >= 0)
+
+    # Every live token is owned by exactly one rank, and padded tokens are owned by neither.
+    owned_sum = per_rank_owned[0].to(torch.int32) + per_rank_owned[1].to(torch.int32)
+    assert (owned_sum[:expected_total_live] == 1).all()
+    assert (owned_sum[expected_total_live:] == 0).all()
 
 
 def test_vram_deduplication_views_and_shared_token_page_table() -> None:

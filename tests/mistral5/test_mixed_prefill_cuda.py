@@ -791,7 +791,7 @@ def test_prepared_decoder_mixed_parity_and_cudagraph_cuda(decode_mode: str) -> N
         session.tune(show_progress=False)
         session.freeze()
 
-        # Poison both overlay_slab and dedicated gated_mx.scale_mma with 0xFF to catch unpadded M-tail reads.
+        # Poison overlay_slab (including aliased gated_mx.scale_mma) with 0xFF to catch unpadded M-tail reads.
         if shared_scratch.overlay_slab is not None:
             shared_scratch.overlay_slab.fill_(0xFF)
         if shared_scratch.gdp.gated_mx is not None:

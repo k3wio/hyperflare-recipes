@@ -139,7 +139,10 @@
   bindings (vision prompts remain on solo prefill), opt out of async grammar
   delivery, share the offset-zero prefill `DecoderScratch` and one packed
   `token_page_table`, and isolate prompt state from speculative verification,
-  `ConvSpeculativeState` rollback, and MTP draft rollout.
+  `ConvSpeculativeState` rollback, and MTP draft rollout. `--mixed-prefill` is
+  live-verified on single-GPU SM120 TP1 (`nemochonk-nano`); TP > 1 and DCP
+  `--mixed-prefill` execution remain unverified on multi-GPU hardware (DCP
+  metadata packing is covered on CPU).
 - **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
@@ -199,7 +202,9 @@
   tiered MoE offload (`--enable-offload --offload-only --gdp-quantization mxfp8`)
   is qualified on single-host SM120 at TP1 and TP2 (1x and 2x RTX PRO 5000
   72GB Blackwell with Pixtral vision, resident MTP, and 1,052,672-token KV
-  cache). Nano TP4, Nano TP2 offload, Flash TP8, cross-node RoCE TP, and
+  cache). `--mixed-prefill` is live-verified on single-GPU SM120 TP1
+  (`nemochonk-nano`); TP > 1 and DCP `--mixed-prefill` execution, Nano TP4,
+  Nano TP2 offload, Flash TP8, cross-node RoCE TP, and
   SM103/SM121 resident and offload execution are declared but unqualified
   (tracked in [`docs/TODO.txt`](../TODO.txt)).
 
