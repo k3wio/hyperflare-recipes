@@ -33,6 +33,7 @@ from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
+    PackedPrefillParameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
     mxfp8_packed_bytes,
@@ -523,6 +524,7 @@ class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(

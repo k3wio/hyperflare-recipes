@@ -24,7 +24,11 @@
   non-terminal `prefill` graphs (which preserve last-token hidden states and
   MTP cache absorption while eliding `lm_head` and sampling) and
   `terminal_prefill` graphs, keeping `prefill256` as a single always-sampling
-  bucket.
+  bucket. Passing `--packed-prefill` adds multi-request text-only
+  `terminal_prefill` graphs (`B >= 2`, `W_req` up to 512, packed capacity up to
+  4,096 bounded by concurrency and chunk size) sharing `shared_prefill_scratch`
+  and one per-token page-table buffer across serialized replays, with compact
+  ragged `P`-row MTP absorption.
 - **Backbone architecture and precision:**
   - **Nano:** 72 sublayers (`n_layers=72`, `dim=3072`) fused into 40 blocks
     combining 32 Gated DeltaProduct (GDP, 24 heads, `qk_head_dim=128`,
