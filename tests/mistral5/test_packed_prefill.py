@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from safetensors.torch import save_file
 import torch
 import torch.nn.functional as F
 
@@ -53,10 +54,11 @@ from hyperflare_recipes.recipes.mistral5.decoder import (
     _num_warps_for_block,
 )
 from hyperflare_recipes.recipes.mistral5.frontend import VOCABULARY
+from hyperflare_recipes.recipes.mistral5.localspark import DONOR_TOPK
 from hyperflare_recipes.recipes.mistral5.mlp import UngatedMLPWeights
 from hyperflare_recipes.recipes.mistral5.mtp import MTP_PAGE_SIZE, PreparedMistral5MTP
 from hyperflare_recipes.recipes.mistral5.pool import PAGE_TOKENS, Mistral5StatePool
-from hyperflare_recipes.recipes.mistral5.recipe import RECIPE, Mistral5Parameters
+from hyperflare_recipes.recipes.mistral5.recipe import RECIPE, LocalSparkParameters, Mistral5Parameters
 from hyperflare_recipes.recipes.mistral5.weights import (
     BlockWeights,
     DSAIndexerWeights,
@@ -78,6 +80,7 @@ from ignition.components.sampling import (
     DeviceRequestState,
     RequestAdmission,
 )
+from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
@@ -499,6 +502,8 @@ def test_packed_batch_init_guards_and_mtp_vmm_dispatch_cpu(monkeypatch: pytest.M
     packed_calls: list[dict[str, object]] = []
 
     class _FakeMTP:
+        is_local = False
+
         def absorb_packed(
             self,
             token_ids,
@@ -723,6 +728,189 @@ def test_packed_prefill_native_helios_catalog_validation_cpu(
             speculative_fixed_width=cfg.speculative_fixed_width,
         )
     validate_catalog(manifest, json.dumps(server_config))
+
+
+def test_packed_prefill_localspark_compatibility_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--packed-prefill fails closed with --mtp-local-window and composes cleanly with --mtp-overlay."""
+    ckpt = recipes.resolve("nemochonk-nano").checkpoint
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=ckpt, world_size=1)
+
+    # 1. --packed-prefill + --mtp-local-window fails closed at CLI validation and PreparationConfig.
+    bad_params = _with_packed(
+        RECIPE.parameters,
+        True,
+        localspark=LocalSparkParameters(mtp_local_window=256),
+    )
+    with pytest.raises(UsageError, match="--packed-prefill is not supported with --mtp-local-window"):
+        bad_params.validate(ctx)
+    with pytest.raises(ValueError, match="--packed-prefill is not supported with --mtp-local-window"):
+        PreparationConfig(parameters=bad_params)
+
+    # 2. --packed-prefill + --mtp-overlay (both plain and GlobalKVTap) is accepted without --mtp-local-window.
+    plain_overlay = tmp_path / "plain_overlay.safetensors"
+    save_file({"mtp_layers.0.attention_norm.weight": torch.ones(4, dtype=torch.float32)}, str(plain_overlay))
+    gkv_overlay = tmp_path / "gkv_overlay.safetensors"
+    save_file(
+        {
+            "mtp_layers.0.attention_norm.weight": torch.ones(4, dtype=torch.float32),
+            "mtp_layers.0.global_kv_tap.in_norm.weight": torch.ones(4, dtype=torch.float32),
+        },
+        str(gkv_overlay),
+    )
+    for overlay_path, expect_gkv in ((plain_overlay, False), (gkv_overlay, True)):
+        ok_params = _with_packed(
+            RECIPE.parameters,
+            True,
+            localspark=LocalSparkParameters(mtp_overlay=str(overlay_path)),
+        )
+        ok_params.validate(ctx)
+        cfg = PreparationConfig(parameters=ok_params)
+        assert cfg.packed_prefill is True
+        assert cfg.mtp_overlay == str(overlay_path)
+        assert cfg.mtp_local_window is None
+        _, fwd_ns, _ = _preparation_identities({"dim": 3072}, ["h0"], cfg, world_size=1)
+        assert fwd_ns["packed_prefill"] is True
+        assert "mtp_overlay_sha256" in fwd_ns
+        assert bool(fwd_ns.get("has_global_kv_tap", False)) is expect_gkv
+
+    # 3. _PreparedMTPPrefill and PreparedMistral5MTP.absorb_packed fail closed on local-window / missing draft_tables.
+    packed_gen = SimpleNamespace(
+        batch=SimpleNamespace(rows=4, tokens=32),
+        decoder=SimpleNamespace(config=SimpleNamespace(dim=8)),
+    )
+    with pytest.raises(ValueError, match="packed MTP prefill requires paged draft_tables"):
+        _PreparedMTPPrefill(packed_gen, SimpleNamespace(is_local=True), torch.zeros((4, 2), dtype=torch.int32))
+    with pytest.raises(ValueError, match="packed MTP prefill requires paged draft_tables"):
+        _PreparedMTPPrefill(packed_gen, SimpleNamespace(is_local=False), None)
+
+    local_mtp = object.__new__(PreparedMistral5MTP)
+    local_mtp.is_local = True
+    with pytest.raises(RuntimeError, match="absorb_packed requires a paged MTPPool"):
+        local_mtp.absorb_packed(
+            torch.zeros(4, dtype=torch.int64),
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            torch.zeros((2, 8), dtype=torch.bfloat16),
+            row_ids=torch.zeros(4, dtype=torch.int32),
+            row_starts=torch.zeros(2, dtype=torch.int32),
+            start_positions=torch.zeros(2, dtype=torch.int64),
+            active=torch.ones(2, dtype=torch.bool),
+            page_tables=torch.zeros((2, 2), dtype=torch.int32),
+        )
+
+    # 4. Packed _PreparedTextGeneration saves per-row donor_selected_positions via logit_row_indices[B].
+    prepared_donor: list[tuple[tuple[int, int, int], torch.Tensor]] = []
+    launched_donor: list[tuple[tuple[int, int, int], torch.Tensor, torch.Tensor]] = []
+
+    class _FakeAllReduce:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            pass
+
+        def __call__(self, x):
+            return x
+
+    class _FakeSampling:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare(self):
+            pass
+
+        def functional(self, **kwargs):
+            pass
+
+        def run(self, logits):
+            del logits
+
+    monkeypatch.setattr(bmod, "PreparedAllReduce", _FakeAllReduce)
+    monkeypatch.setattr(bmod, "PreparedSampling", _FakeSampling)
+    monkeypatch.setattr(bmod, "prepare_sampling_broadcast", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bmod, "save_hidden", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        bmod,
+        "prepare_triton",
+        lambda fn, args, grid, **opts: (
+            prepared_donor.append((grid, args[1])),
+            SimpleNamespace(compiled="donor_prog"),
+        )[1],
+    )
+    monkeypatch.setattr(
+        bmod,
+        "launch_triton",
+        lambda fn, prog, args, grid, **opts: launched_donor.append((grid, args[1], args[4])),
+    )
+
+    rows, packed_tokens, dim = 4, 32, 8
+    logit_row_indices = torch.tensor([3, 8, 12, 12], dtype=torch.int64)
+    final_state_indices = torch.tensor([2, 3, 4, 0], dtype=torch.int64)
+    selected_positions = torch.zeros((packed_tokens, DONOR_TOPK), dtype=torch.int32)
+    donor_pool = SimpleNamespace(
+        include_donor_indices=True,
+        last_hidden=torch.zeros((8, dim), dtype=torch.bfloat16),
+        donor_selected_positions=torch.zeros((8, DONOR_TOPK), dtype=torch.int32),
+    )
+    fake_batch = SimpleNamespace(
+        rows=rows,
+        tokens=packed_tokens,
+        capacity=8,
+        requests=SimpleNamespace(generation=torch.zeros(8, dtype=torch.int64)),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.zeros(8, dtype=torch.int32),
+            row_generations=torch.zeros(8, dtype=torch.int64),
+            live_rows=torch.tensor([3], dtype=torch.int32),
+            sample_enabled=torch.ones(8, dtype=torch.int32),
+        ),
+        metadata=SimpleNamespace(
+            logit_row_indices=logit_row_indices,
+            gdp=SimpleNamespace(final_state_indices=final_state_indices),
+        ),
+        validate=lambda *, draft_tables=None: (torch.zeros((1, 16), dtype=torch.bfloat16), torch.zeros(8, dtype=torch.bool)),
+        begin=lambda totals, present: (
+            torch.tensor([True, True, True, False]),
+            torch.zeros(rows, dtype=torch.int64),
+            torch.tensor([0, 1, 2, 0], dtype=torch.int64),
+        ),
+        finish=lambda: None,
+    )
+    fake_decoder = SimpleNamespace(
+        scratch=SimpleNamespace(
+            logits=torch.zeros((rows, 16), dtype=torch.float32),
+            selected_hidden=torch.zeros((rows, dim), dtype=torch.bfloat16),
+            sparse_mqa=SimpleNamespace(indexer=SimpleNamespace(selected_positions=selected_positions)),
+        ),
+        embedding=lambda: torch.zeros((packed_tokens, dim), dtype=torch.bfloat16),
+        forward_embeddings=lambda emb, compute_logits=True: (
+            torch.zeros((rows, 16), dtype=torch.float32),
+            torch.zeros((packed_tokens, dim), dtype=torch.bfloat16),
+        ),
+    )
+    gen = _PreparedTextGeneration(
+        fake_decoder,
+        fake_batch,
+        donor_pool,
+        SimpleNamespace(),
+        torch.zeros(1, dtype=torch.int64),
+        torch.zeros(1, dtype=torch.int64),
+        runtime=None,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=None,
+        name="packed-donor.gen",
+        sample=True,
+    )
+    gen.forward()
+    assert len(prepared_donor) == 1
+    assert prepared_donor[0][0] == (rows, DONOR_TOPK // 256, 1)
+    assert prepared_donor[0][1] is logit_row_indices
+    assert len(launched_donor) == 1
+    assert launched_donor[0][0] == (rows, DONOR_TOPK // 256, 1)
+    assert launched_donor[0][1] is logit_row_indices
+    assert launched_donor[0][2].tolist() == [1, 1, 1, 0]
 
 
 def test_packed_prefill_batch_validation_compaction_and_request_ids_cuda() -> None:
@@ -1523,6 +1711,7 @@ def test_packed_prefill_generation_and_absorb_packed_cudagraph_cuda() -> None:
         run_cache_write=lambda: None,
     )
     mtp = object.__new__(PreparedMistral5MTP)
+    mtp.is_local = False
     mtp.config = SimpleNamespace(dim=dim)
     mtp.max_prefill_tokens = packed_tokens
     mtp.max_pages_per_seq = blocks

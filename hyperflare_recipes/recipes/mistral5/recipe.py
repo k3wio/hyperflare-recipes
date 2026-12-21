@@ -618,6 +618,8 @@ class Mistral5Parameters(RecipeParameters):
                     "--mtp-overlay with GlobalKVTap requires replicated KV caches; "
                     "pass --no-context-parallel on TP > 1"
                 )
+        if self.packed_prefill.enabled and self.localspark.mtp_local_window is not None:
+            raise UsageError("--packed-prefill is not supported with --mtp-local-window")
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)

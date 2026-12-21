@@ -3550,6 +3550,11 @@ class PreparedMistral5MTP:
         ``local == 0`` with ``previous_hidden[b]``. Padded tail positions (``row_ids[t] < 0``) and
         inactive lanes emit ``slot = -1`` without mutating MTP caches.
         """
+        if self.is_local:
+            raise RuntimeError(
+                "PreparedMistral5MTP.absorb_packed requires a paged MTPPool "
+                "and is not supported with --mtp-local-window"
+            )
         if token_ids.ndim != 1 or hidden_states.ndim != 2 or previous_hidden.ndim != 2:
             raise ValueError(
                 "absorb_packed expects token_ids [P], hidden_states [P, dim], and previous_hidden [B, dim]"
@@ -3588,6 +3593,7 @@ class PreparedMistral5MTP:
             )
 
         lane = self.absorb_lane(packed_tokens)
+        assert lane.slot_mapping is not None
         lane_rows = lane.rows
         active_i32 = active if active.dtype == torch.int32 else active.to(torch.int32)
         key = (

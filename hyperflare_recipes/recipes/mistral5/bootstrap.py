@@ -602,6 +602,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("--mtp-local-window requires enabled MTP speculation with positive draft depth")
             if type(self.mtp_local_window) is not int or self.mtp_local_window < 16:
                 raise ValueError(f"--mtp-local-window must be an integer >= 16, got {self.mtp_local_window!r}")
+        if self.packed_prefill and self.mtp_local_window is not None:
+            raise ValueError("--packed-prefill is not supported with --mtp-local-window")
         if self.mtp and max(self.speculative_widths) > 8:
             raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
@@ -1335,6 +1337,10 @@ class _PreparedMTPPrefill:
         mtp: PreparedMistral5MTP,
         draft_tables: torch.Tensor | None,
     ) -> None:
+        if int(getattr(generation.batch, "rows", 1)) > 1 and (mtp.is_local or draft_tables is None):
+            raise ValueError(
+                "packed MTP prefill requires paged draft_tables and is not supported with --mtp-local-window"
+            )
         self.generation = generation
         self.mtp = mtp
         self.draft_tables = draft_tables
@@ -1358,6 +1364,10 @@ class _PreparedMTPPrefill:
 
         final_hidden, active, start_positions, safe_slots = g.forward(draft_tables=self.draft_tables)
         if rows > 1:
+            if self.mtp.is_local or self.draft_tables is None:
+                raise ValueError(
+                    "packed MTP prefill requires paged draft_tables and is not supported with --mtp-local-window"
+                )
             self.mtp.absorb_packed(
                 b.token_ids_i64,
                 final_hidden,
@@ -3514,7 +3524,8 @@ def _prepare_rank_body(
                 if enabled:
                     assert spec_ctx is not None
                     fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
-                    fields.append("draft_page_tables")
+                    if has_paged_mtp:
+                        fields.append("draft_page_tables")
                 # Contract 3: packed multi-request prefill graphs omit vision bindings (text-only).
                 add(
                     name,

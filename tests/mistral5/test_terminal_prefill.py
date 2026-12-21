@@ -409,6 +409,8 @@ def test_mtp_prefill_non_terminal_to_terminal_lag1_hidden_handoff_cpu(
     absorbed: list[tuple[torch.Tensor, torch.Tensor, int, int]] = []
 
     class _FakeMTP:
+        is_local = False
+
         def absorb_batch(self, shifted_tokens, shifted_hidden, *, start_positions, counts, page_tables):
             del page_tables
             absorbed.append(
