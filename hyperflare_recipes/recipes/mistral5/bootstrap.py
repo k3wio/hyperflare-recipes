@@ -35,6 +35,11 @@ from hyperflare_recipes.components.grammar_delivery import (
     resolve_grammar_delivery,
 )
 from hyperflare_recipes.components.maintenance import PreparedMaintenance as StateMaintenance
+from hyperflare_recipes.components.mixed_batch import (
+    mixed_graph_name,
+    mixed_sample_rows,
+    mixed_token_capacity,
+)
 from hyperflare_recipes.components.packed_prefill import (
     DEFAULT_PACKED_PREFILL_CANDIDATES,
     SMALL_BATCH_PACKED_PREFILL_CANDIDATES,
@@ -118,7 +123,7 @@ from .decoder import (
     decoder_weights_support_fused_w2_mxfp8,
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
-from .gdp import GDPMultiLayerRecords
+from .gdp import GDPMultiLayerRecords, MixedGDPScratch
 from .localspark import (
     DONOR_KV_BLOCK_IDX,
     DONOR_TOPK,
@@ -126,6 +131,12 @@ from .localspark import (
     _gather_donor_selected_positions_kernel,
     _save_donor_selected_positions_kernel,
     validate_donor_blocks,
+)
+from .mixed import (
+    MixedPromptMTPScratch,
+    PreparedMixedSpeculativeRound,
+    PreparedMixedW1Core,
+    PreparedMixedW1Round,
 )
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
@@ -204,12 +215,13 @@ def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
 
 def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
     """Return sorted distinct batch sizes that run MTP draft proposals."""
-    batches = sorted({b for b, w in config.speculative_shapes if w > 1})
-    return tuple(batches) if batches else (slots,)
+    batches = {b for b, w in config.speculative_shapes if w > 1}
+    batches.update(b for enabled, b, w, _ in config.mixed_shapes if enabled and w > 1)
+    return tuple(sorted(batches)) if batches else (slots,)
 
 
 def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
-    """Return sorted distinct token counts absorbed by MTP across prefill and speculative graphs."""
+    """Return sorted distinct token counts absorbed by MTP across prefill, speculative, and mixed graphs."""
     w = config.mtp_local_window
     if w is not None:
         caps = {min(cap, w) for cap in config.prefill_capacities}
@@ -217,6 +229,10 @@ def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]
         caps = set(config.prefill_capacities)
     caps.update(packed for _, _, packed in config.packed_prefill_shapes)
     caps.update(b * w_spec for b, w_spec in config.speculative_shapes)
+    for enabled, b, w_mix, p in config.mixed_shapes:
+        if enabled:
+            caps.add(p)
+            caps.add(b * w_mix)
     return tuple(sorted(caps)) if caps else (slots,)
 
 
@@ -226,10 +242,10 @@ def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: in
 
 
 def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
-    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume vs speculative)."""
+    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume vs speculative/mixed)."""
     if _uses_vocabulary_parallel_sampling(config, world_size):
-        return slots
-    return _sample_rows(config, slots)
+        return max(slots, config.mixed_max_w1_samples)
+    return max(_sample_rows(config, slots), config.mixed_max_samples)
 
 
 def _sampling_summary_columns(world_size: int, max_width: int) -> int:
@@ -305,14 +321,31 @@ def _one_shot_all_reduce_tokens(
     if config.mtp_local_window is not None:
         prefill_tokens = (*prefill_tokens, min(config.prefill_chunk_size, config.mtp_local_window))
     if uses_prefill_dma:
+        mixed_absorb_one_shot = max(
+            (
+                n
+                for enabled, b, w, p in config.mixed_shapes
+                if enabled
+                for n in (p, b * w)
+                if n < DMA_PREFILL_TOKENS
+            ),
+            default=0,
+        )
         return one_shot_all_reduce_tokens(
             decode_tokens=sample_rows,
             prefill_capacities=prefill_tokens,
             dma_threshold=DMA_PREFILL_TOKENS,
             draft_tokens=max_absorb_tokens,
-            extra_tokens=slots,
+            extra_tokens=max(slots, config.mixed_max_one_shot_tokens, mixed_absorb_one_shot),
         )
-    return max(config.prefill_chunk_size, sample_rows, max_absorb_tokens, slots)
+    return max(
+        config.prefill_chunk_size,
+        sample_rows,
+        max_absorb_tokens,
+        slots,
+        config.packed_prefill_max_tokens,
+        config.mixed_max_tokens,
+    )
 
 
 def _prefill_collective_runtime(tokens: int, collective, prefill_collective):
@@ -352,7 +385,7 @@ def _collective_runtimes(
     ipc = None if core_storage is None else core_storage.peer_storage
     sample_rows = _sample_rows(config, slots)
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
-    max_tokens = max(config.prefill_chunk_size, sample_rows)
+    max_tokens = max(config.prefill_chunk_size, sample_rows, config.packed_prefill_max_tokens, config.mixed_max_tokens)
     vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
     if coordinator is not None and coordinator.spans_hosts:
         one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
@@ -537,6 +570,43 @@ class PreparationConfig(BasePreparationConfig):
         )
 
     @property
+    def mixed_prefill(self) -> bool:
+        return bool(self.parameters.mixed_prefill and self.parameters.mixed_prefill.enabled)
+
+    @property
+    def mixed_shapes(self) -> tuple[tuple[bool, int, int, int], ...]:
+        if not self.mixed_prefill or self.parameters.mixed_prefill is None:
+            return ()
+        return self.parameters.mixed_prefill.shapes(
+            self.max_active,
+            self.prefill_chunk_size,
+            self.parameters.speculation,
+        )
+
+    @property
+    def mixed_max_tokens(self) -> int:
+        return max((mixed_token_capacity(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_min_tokens(self) -> int:
+        return min((mixed_token_capacity(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_max_samples(self) -> int:
+        return max((mixed_sample_rows(b, w) for _, b, w, _ in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_max_w1_samples(self) -> int:
+        return max((mixed_sample_rows(b, 1) for _, b, w, _ in self.mixed_shapes if w == 1), default=0)
+
+    @property
+    def mixed_max_one_shot_tokens(self) -> int:
+        return max(
+            (t for _, b, w, p in self.mixed_shapes if (t := mixed_token_capacity(b, w, p)) < DMA_PREFILL_TOKENS),
+            default=0,
+        )
+
+    @property
     def prefill_capacities(self) -> tuple[int, ...]:
         return prefill_capacities(self.prefill_chunk_size)
 
@@ -565,7 +635,10 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def preparation_pages(self) -> int:
-        min_prefill_pages = -(-self.prefill_chunk_size // self.page_tokens) + 2
+        min_prefill_pages = (
+            -(-max(self.prefill_chunk_size, self.packed_prefill_max_tokens, self.mixed_max_tokens) // self.page_tokens)
+            + 2
+        )
         return min(self.page_capacity, max(2 * self.request_capacity, min_prefill_pages))
 
     @property
@@ -575,8 +648,12 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, Mistral5Parameters):
             raise TypeError("Mistral 5 PreparationConfig requires Mistral5Parameters")
-        if type(self.compile_decoder) is not bool or type(self.stream_overlap) is not bool:
-            raise TypeError("compile_decoder and stream_overlap must be booleans")
+        if (
+            type(self.compile_decoder) is not bool
+            or type(self.stream_overlap) is not bool
+            or type(self.mixed_prefill) is not bool
+        ):
+            raise TypeError("compile_decoder, stream_overlap, and mixed_prefill must be booleans")
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
@@ -666,6 +743,7 @@ class BatchInputs:
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
+    prefill_row: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
     def allocate(
@@ -676,6 +754,7 @@ class BatchInputs:
         *,
         capacity: int = 4,
         steering: bool = False,
+        mixed: bool = False,
     ) -> BatchInputs:
         if any(type(v) is not int or v <= 0 for v in (tokens, blocks)):
             raise ValueError("Mistral 5 upload capacities require positive token and page counts")
@@ -689,6 +768,7 @@ class BatchInputs:
             torch.full((capacity, blocks), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
             steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
+            prefill_row=torch.full((1,), -1, dtype=torch.int32, device=device) if mixed else None,
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
@@ -1548,6 +1628,8 @@ class _SpeculativeContext:
         page_tokens: int = PAGE_TOKENS,
         offload_overlap: bool = False,
         mtp_local_window: int | None = None,
+        max_conv_batch: int | None = None,
+        max_record_slots: int | None = None,
     ) -> None:
         device = pool.backing.device
         blocks = int(inputs.page_tables.shape[1])
@@ -1661,6 +1743,25 @@ class _SpeculativeContext:
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+        cfg = weights.config
+        record_slots = max(1, max_verify_tokens if max_record_slots is None else max_record_slots)
+        self.shared_gdp_records = GDPMultiLayerRecords.allocate(
+            cfg.num_gdp_blocks,
+            record_slots,
+            cfg.local_gdp_v_heads(weights.shard),
+            1,
+            device,
+            num_householder=cfg.gdp.num_householder,
+            key_head_dim=cfg.gdp.qk_head_dim,
+            value_head_dim=cfg.gdp.v_head_dim,
+        )
+        conv_dim = cfg.gdp.conv_dim // weights.shard.world_size
+        conv_batch = max(max_decode_batch, 1 if max_conv_batch is None else max_conv_batch)
+        self.shared_conv_snapshot = torch.zeros(
+            (cfg.num_gdp_blocks, conv_batch, cfg.gdp.conv_kernel_size - 1, conv_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
         weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
         verify_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
             max_verify_tokens,
@@ -1708,12 +1809,16 @@ class _SpeculativeContext:
     def verify_scratch_for(self, tokens: int) -> DecoderScratch:
         return self.shared_verify_scratch.rows(tokens, logit_rows=tokens)
 
+    def gdp_records_for(self, batch: int, width: int) -> GDPMultiLayerRecords:
+        return self.shared_gdp_records.view(batch, width)
+
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
         existing = self.conv_states_by_batch.get(batch)
         if existing is not None:
             return existing
         cfg = self.weights.config
         conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
+        shared_snap = getattr(self, "shared_conv_snapshot", None)
         state = ConvSpeculativeState(
             num_layers=cfg.num_gdp_blocks,
             max_seqs=batch,
@@ -1722,6 +1827,7 @@ class _SpeculativeContext:
             max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
+            snapshot=None if shared_snap is None else shared_snap[:, :batch],
         )
         state.bind_conv_states(self._gdp_conv_views, index_dtype=torch.int64)
         self.conv_states_by_batch[batch] = state
@@ -1743,16 +1849,7 @@ class _PreparedSpeculativeRound:
         cfg = ctx.weights.config
         self.local_vocab = cfg.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
 
-        self.gdp_records = GDPMultiLayerRecords.allocate(
-            cfg.num_gdp_blocks,
-            batch,
-            cfg.local_gdp_v_heads(ctx.weights.shard),
-            width,
-            device,
-            num_householder=cfg.gdp.num_householder,
-            key_head_dim=cfg.gdp.qk_head_dim,
-            value_head_dim=cfg.gdp.v_head_dim,
-        )
+        self.gdp_records = ctx.gdp_records_for(batch, width)
         self.verify_metadata = Mistral5Metadata.allocate(
             batch * width,
             batch,
@@ -2665,6 +2762,8 @@ def _preparation_identities(
     if config.context_parallel:
         tuning_payload["context_parallel"] = True
     forward_namespace: dict[str, object] = {}
+    if config.mixed_prefill:
+        forward_namespace["mixed_prefill"] = True
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
     if config.gdp_quantization is not None:
@@ -3042,7 +3141,12 @@ def _prepare_rank_body(
         requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
         has_steering = weights.steering is not None
         inputs = BatchInputs.allocate(
-            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering
+            max(config.prefill_chunk_size, config.packed_prefill_max_tokens, config.mixed_max_tokens),
+            blocks,
+            device,
+            capacity=slots,
+            steering=has_steering,
+            mixed=config.mixed_prefill,
         )
         admission = AdmissionBuffers.allocate(device, vocab_size=VOCABULARY, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
@@ -3052,6 +3156,7 @@ def _prepare_rank_body(
             (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
             device=device,
         )
+        mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         grammar_delivery = attach_recipe_grammar_delivery(
             requests,
             config,
@@ -3065,7 +3170,7 @@ def _prepare_rank_body(
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         sample_rows = _sample_rows(config, slots)
-        max_tokens = max(config.prefill_chunk_size, sample_rows)
+        max_tokens = max(config.prefill_chunk_size, sample_rows, config.packed_prefill_max_tokens, config.mixed_max_tokens)
         exchange_rows = min(SLICE_ROWS, max_tokens)
         collective, prefill_collective, vocabulary_collective, vision_collective = _collective_runtimes(
             config,
@@ -3214,6 +3319,15 @@ def _prepare_rank_body(
 
         spec_ctx: _SpeculativeContext | None = None
         if config.mtp:
+            mixed_spec_records = max(
+                (b * w for en, b, w, _ in config.mixed_shapes if en and w > 1),
+                default=0,
+            )
+            max_verify_tokens = max((b * w for b, w in config.speculative_shapes), default=config.max_active)
+            max_conv_batch = max(
+                max((b for b, _ in config.speculative_shapes), default=1),
+                max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
+            )
             spec_ctx = _SpeculativeContext(
                 weights,
                 pool,
@@ -3230,10 +3344,10 @@ def _prepare_rank_body(
                 coordinator=coordinator,
                 sampling_runtime=sampling_collective,
                 logprob_runtime=logprob_collective,
-                max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
+                max_prefill_tokens=max(config.prefill_chunk_size, sample_rows, config.mixed_max_tokens),
                 decode_batch_capacities=_decode_batch_capacities(config, slots),
                 absorb_capacities=_absorb_capacities(config, slots),
-                max_verify_tokens=max((b * w for b, w in config.speculative_shapes), default=config.max_active),
+                max_verify_tokens=max_verify_tokens,
                 min_verify_tokens=min((b * w for b, w in config.speculative_shapes), default=1),
                 max_draft_tokens=config.max_draft_tokens,
                 stream_overlap=config.stream_overlap,
@@ -3241,6 +3355,8 @@ def _prepare_rank_body(
                 page_tokens=config.page_tokens,
                 offload_overlap=bool(tiered.enabled),
                 mtp_local_window=config.mtp_local_window,
+                max_conv_batch=max_conv_batch,
+                max_record_slots=max(max_verify_tokens, mixed_spec_records),
             )
             if has_paged_mtp:
                 assert spec_ctx.draft_tables is not None
@@ -3256,6 +3372,8 @@ def _prepare_rank_body(
     ] = {}
     decode_decoders: dict[int, PreparedMistral5Decoder] = {}
     speculative_rounds: list[_PreparedSpeculativeRound] = []
+    mixed_rounds: list[object] = []
+    mixed_decoders: list[PreparedMistral5Decoder] = []
     zero_scratch_tensors: list[torch.Tensor] = []
 
     graph_modes = serving_modes(config.mtp, config.mtp_only)
@@ -3295,6 +3413,19 @@ def _prepare_rank_body(
         *(("draft_page_tables",) if has_paged_mtp else ()),
         *steer_field,
     )
+    base_mixed_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "prefill_row",
+        "query_lengths",
+        "token_ids",
+        "page_tables",
+        "sample_enabled",
+        "sampling_grammar_mask",
+        *steer_field,
+    )
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
 
     graph_count = (
@@ -3307,6 +3438,7 @@ def _prepare_rank_body(
         )
         + (len(config.batch_capacities) if False in graph_modes else 0)
         + (len(config.speculative_shapes) if config.mtp else 0)
+        + len(config.mixed_shapes)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
     )
 
@@ -3321,6 +3453,7 @@ def _prepare_rank_body(
             *,
             enabled=None,
             packed_token_capacity: int = 0,
+            prefill_capacity: int = 0,
         ) -> None:
             forwards[name] = fn
             signatures[name] = GraphSignature(
@@ -3330,6 +3463,7 @@ def _prepare_rank_body(
                 tuple(fields),
                 speculation_enabled=enabled,
                 packed_token_capacity=packed_token_capacity,
+                prefill_capacity=prefill_capacity,
             )
             stage.update(advance=1)
 
@@ -3363,33 +3497,48 @@ def _prepare_rank_body(
         )
         max_prefill_cap = max(all_prefill_token_caps)
         min_prefill_cap = min(all_prefill_token_caps)
+        max_shared_tokens = max(max_prefill_cap, config.mixed_max_tokens)
+        min_shared_tokens = (
+            min(min_prefill_cap, config.mixed_min_tokens)
+            if config.mixed_min_tokens > 0
+            else min_prefill_cap
+        )
         weights_support_mxfp8 = decoder_weights_support_fused_w2_mxfp8(weights, device)
         prefill_w2_mx = weights_support_mxfp8 and uses_quantized_dense_activation(
-            max_prefill_cap,
+            max_shared_tokens,
             activation_mode="auto",
             session=session,
             device=device,
         )
         prefill_all_fused = weights_support_mxfp8 and uses_quantized_dense_activation(
-            min_prefill_cap,
+            min_shared_tokens,
             activation_mode="auto",
             session=session,
             device=device,
         )
         prefill_gdp_mx, prefill_gdp_bf16 = decoder_gdp_gated_scratch_flags(
             weights,
-            min_prefill_cap,
-            max_prefill_cap,
+            min_shared_tokens,
+            max_shared_tokens,
             activation_mode="auto",
             session=session,
             device=device,
         )
+        shared_logit_rows = max(1, config.packed_prefill_max_batch, config.mixed_max_samples)
+        shared_full_logit_rows = max(
+            1,
+            config.packed_prefill_max_batch,
+            config.mixed_max_w1_samples
+            if _uses_vocabulary_parallel_sampling(config, shard.world_size)
+            else config.mixed_max_samples,
+        )
         shared_prefill_scratch = DecoderScratch.allocate(
-            max_prefill_cap,
+            max_shared_tokens,
             model_cfg,
             device,
             world_size=shard.world_size,
-            logit_rows=max(1, config.packed_prefill_max_batch),
+            logit_rows=shared_logit_rows,
+            full_logit_rows=shared_full_logit_rows,
             compute_logits=True,
             context_parallel=context is not None,
             remote=False if context is None else context.remote,
@@ -3636,6 +3785,13 @@ def _prepare_rank_body(
 
         if spec_ctx is not None:
             zero_scratch_tensors.extend(_decoder_scratch_tensors(spec_ctx.shared_verify_scratch))
+            zero_scratch_tensors.extend(
+                (
+                    spec_ctx.shared_gdp_records.delta_cache,
+                    spec_ctx.shared_gdp_records.k_cache,
+                    spec_ctx.shared_gdp_records.decay_cache,
+                )
+            )
             for b_cap, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{b_cap}x{width}"
                 round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
@@ -3645,9 +3801,6 @@ def _prepare_rank_body(
                 zero_scratch_tensors.extend(
                     t
                     for t in (
-                        round_op.gdp_records.delta_cache,
-                        round_op.gdp_records.k_cache,
-                        round_op.gdp_records.decay_cache,
                         round_op.donor_sel_buf,
                         round_op.donor_pt_buf,
                         round_op.donor_clens_buf,
@@ -3655,6 +3808,131 @@ def _prepare_rank_body(
                     if t is not None
                 )
                 add(name, round_op, "speculative", b_cap, width, spec_fields, enabled=True)
+
+        shared_mixed_gdp_scratch: MixedGDPScratch | None = None
+        shared_mixed_prompt_mtp_scratch: MixedPromptMTPScratch | None = None
+        shared_token_page_table: torch.Tensor | None = None
+        mixed_w1_cores: dict[tuple[int, int], PreparedMixedW1Core] = {}
+        if config.mixed_shapes:
+            assert mixed_completions is not None
+            prompt_completion, decode_completion = mixed_completions
+            max_mixed_prefill = max(p for _, _, _, p in config.mixed_shapes)
+            max_mixed_decode = max(b * w for _, b, w, _ in config.mixed_shapes)
+            max_mixed_batch = max(b for _, b, _, _ in config.mixed_shapes)
+            shared_mixed_gdp_scratch = MixedGDPScratch.allocate(
+                max_mixed_prefill,
+                max_mixed_decode,
+                model_cfg.gdp,
+                device,
+                world_size=shard.world_size,
+            )
+            zero_scratch_tensors.extend(shared_mixed_gdp_scratch.tensors())
+            shared_token_page_table = torch.zeros(
+                (config.mixed_max_tokens, blocks), dtype=torch.int32, device=device
+            )
+            zero_scratch_tensors.append(shared_token_page_table)
+            if any(en for en, _, _, _ in config.mixed_shapes):
+                shared_mixed_prompt_mtp_scratch = MixedPromptMTPScratch.allocate(
+                    max_mixed_prefill,
+                    max_mixed_batch,
+                    model_cfg.dim,
+                    device,
+                )
+                zero_scratch_tensors.extend(shared_mixed_prompt_mtp_scratch.tensors())
+            mixed_ordered = sorted(
+                config.mixed_shapes,
+                key=lambda shape: (mixed_token_capacity(shape[1], shape[2], shape[3]), shape[0]),
+                reverse=True,
+            )
+            for enabled, b_cap, width, prefill_cap in mixed_ordered:
+                suffix = "-no-mtp" if config.mtp and not enabled else ""
+                name = mixed_graph_name(b_cap, width, prefill_cap, suffix=suffix)
+                tokens = mixed_token_capacity(b_cap, width, prefill_cap)
+                mixed_runtime = _prefill_collective_runtime(tokens, collective, prefill_collective)
+                fields = (*base_mixed_fields, *(("draft_page_tables",) if enabled else ()))
+                if width == 1:
+                    core_key = (b_cap, prefill_cap)
+                    core = mixed_w1_cores.get(core_key)
+                    if core is None:
+                        core = PreparedMixedW1Core(
+                            weights=weights,
+                            pool=pool,
+                            requests=requests,
+                            inputs=inputs,
+                            workspaces=workspaces,
+                            shared_prefill_scratch=shared_prefill_scratch,
+                            shared_mixed_gdp_scratch=shared_mixed_gdp_scratch,
+                            completion=completion,
+                            prompt_completion=prompt_completion,
+                            decode_completion=decode_completion,
+                            frame=frame,
+                            sequence=sequence,
+                            session=session,
+                            runtime=collective,
+                            prefill_runtime=mixed_runtime,
+                            vocabulary_runtime=vocabulary_collective,
+                            coordinator=coordinator,
+                            context=context,
+                            batch=b_cap,
+                            prefill=prefill_cap,
+                            stream_overlap=prefill_stream_overlap,
+                            indexer_supertile_k=prefill_indexer_supertile_k,
+                            page_tokens=config.page_tokens,
+                            name=mixed_graph_name(b_cap, 1, prefill_cap),
+                            shared_token_page_table=shared_token_page_table,
+                        )
+                        mixed_w1_cores[core_key] = core
+                        mixed_decoders.append(core.mixed_decoder)
+                        cleanup.decoders.append(core.mixed_decoder)
+                    round_op = PreparedMixedW1Round(
+                        core,
+                        spec_ctx=spec_ctx if enabled else None,
+                        prompt_mtp_scratch=shared_mixed_prompt_mtp_scratch if enabled else None,
+                    )
+                    mixed_rounds.append(round_op)
+                    add(
+                        name,
+                        round_op,
+                        "mixed",
+                        b_cap,
+                        1,
+                        fields,
+                        enabled=enabled,
+                        prefill_capacity=prefill_cap,
+                    )
+                else:
+                    assert enabled and spec_ctx is not None and shared_mixed_prompt_mtp_scratch is not None
+                    round_op = PreparedMixedSpeculativeRound(
+                        spec_ctx,
+                        batch=b_cap,
+                        width=width,
+                        prefill=prefill_cap,
+                        name=name,
+                        shared_prefill_scratch=shared_prefill_scratch,
+                        shared_mixed_gdp_scratch=shared_mixed_gdp_scratch,
+                        prompt_mtp_scratch=shared_mixed_prompt_mtp_scratch,
+                        prompt_completion=prompt_completion,
+                        decode_completion=decode_completion,
+                        prefill_runtime=mixed_runtime,
+                        stream_overlap=prefill_stream_overlap,
+                        indexer_supertile_k=prefill_indexer_supertile_k,
+                        shared_token_page_table=shared_token_page_table,
+                    )
+                    mixed_rounds.append(round_op)
+                    mixed_decoders.append(round_op.mixed_decoder)
+                    cleanup.decoders.append(round_op)
+                    cleanup.decoders.append(round_op.mixed_decoder)
+                    zero_scratch_tensors.extend(round_op.disposable_tensors())
+                    add(
+                        name,
+                        round_op,
+                        "mixed",
+                        b_cap,
+                        width,
+                        fields,
+                        enabled=True,
+                        prefill_capacity=prefill_cap,
+                    )
 
         resume_weights = _ResumeWeights(shard=weights.shard, head=weights.lm_head)
         for enabled in graph_modes:
@@ -3720,6 +3998,7 @@ def _prepare_rank_body(
                         *(dec for dec, _, _ in packed_prefill_decoders.values()),
                         *decode_decoders.values(),
                         *(round_op.verify_decoder for round_op in speculative_rounds),
+                        *mixed_decoders,
                     )
                 )
             )
@@ -3858,6 +4137,8 @@ def _prepare_rank_body(
         "prefill_capacities": config.prefill_capacities,
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": config.packed_prefill_shapes,
+        "mixed_prefill": config.mixed_prefill,
+        "mixed_shapes": config.mixed_shapes,
         "free_device_bytes": free,
         "total_device_bytes": total,
         "headroom_bytes": config.headroom_bytes,
@@ -3896,8 +4177,7 @@ def _prepare_rank_body(
         *zero_scratch_tensors,
     ]
     if spec_ctx is not None:
-        for conv_st in spec_ctx.conv_states_by_batch.values():
-            zero_tensors.append(conv_st.snapshot)
+        zero_tensors.append(spec_ctx.shared_conv_snapshot)
         zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
 
     decoders = tuple(
@@ -3907,13 +4187,14 @@ def _prepare_rank_body(
                 *(dec for dec, _, _ in packed_prefill_decoders.values()),
                 *decode_decoders.values(),
                 *(round_op.verify_decoder for round_op in speculative_rounds),
+                *mixed_decoders,
             )
         )
     )
     dcp_collectives = () if context is None else (context.heads, context.candidates)
     close_resources = _collect_close_resources(
         decoders,
-        speculative_rounds,
+        (*speculative_rounds, *mixed_rounds),
         *dcp_collectives,
         *tiered.close_resources(),
         prefill_collective,
@@ -3969,6 +4250,12 @@ def _prepare_rank_body(
             packed_prefill_decoders,
             decode_decoders,
             speculative_rounds,
+            mixed_completions,
+            shared_mixed_gdp_scratch,
+            shared_mixed_prompt_mtp_scratch,
+            shared_token_page_table,
+            mixed_w1_cores,
+            mixed_rounds,
             *tiered.resources(),
         ),
     )

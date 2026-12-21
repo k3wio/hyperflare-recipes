@@ -121,9 +121,25 @@
   A16 vocabulary projection for MTP draft proposals while keeping exact
   BF16-to-FP32 target verification logits. Continuation rows persist GDP
   recurrent and convolution state, target partial KV pages, and two trailing
-  shifted MTP KV and index pages for prefix snapshot and restore. See
+  shifted MTP KV and index pages for prefix snapshot and restore. Across
+  serialized speculative and mixed rounds, `GDPMultiLayerRecords` and
+  `ConvSpeculativeState` share one contiguous backing allocation each rather
+  than duplicating buffers per `(batch, width)` bucket. See
   [LocalSpark MTP](#localspark-mtp) for opt-in `--mtp-overlay` (`GlobalKVTap`)
   and `--mtp-local-window` ring-buffer preparation.
+- **Mixed prefill and decode (`--mixed-prefill`):** Combines one text prompt
+  lane (bounded prompt capacities up to `1024` tokens, preserving the `1024`
+  anchor at `chunk=4096` and `512` at `chunk=2048`) with concurrent decode or
+  speculative-verify lanes in one packed `PreparedMistral5Decoder` pass of
+  `T = prefill + (batch - 1) * width` tokens. Embedding, 3-stream wide
+  residual, dense FFNs, Shortcut Latent MoE, Sparse MQA + DSA indexer, and GDP
+  dense projections run packed across all `T` tokens while only GDP short
+  convolution and recurrence partition into `gdp_prefill` (prompt) and
+  `gdp_decode` (decode or speculative verify). Mixed graphs omit vision
+  bindings (vision prompts remain on solo prefill), opt out of async grammar
+  delivery, share the offset-zero prefill `DecoderScratch` and one packed
+  `token_page_table`, and isolate prompt state from speculative verification,
+  `ConvSpeculativeState` rollback, and MTP draft rollout.
 - **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
@@ -162,6 +178,7 @@
   routing prefill reductions through the SM `AllReduce` channel.
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
+  `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,

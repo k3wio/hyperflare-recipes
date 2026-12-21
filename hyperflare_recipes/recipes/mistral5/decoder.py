@@ -32,6 +32,7 @@ from .gdp import (
     GDPMetadata,
     GDPMultiLayerRecords,
     GDPScratch,
+    MixedGDPPartitions,
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
@@ -302,6 +303,7 @@ class DecoderScratch:
         *,
         world_size: int = 1,
         logit_rows: int | None = None,
+        full_logit_rows: int | None = None,
         compute_logits: bool = True,
         context_parallel: bool = False,
         remote: bool = False,
@@ -333,10 +335,11 @@ class DecoderScratch:
             logits_dtype = torch.float32 if config.unemb_logits_in_fp32 else torch.bfloat16
             local_vocab = config.vocab_size // world_size
             local_logits = torch.zeros((eff_logit_rows, local_vocab), dtype=logits_dtype, device=device)
+            eff_full_logit_rows = eff_logit_rows if full_logit_rows is None else int(full_logit_rows)
             logits = (
                 local_logits
                 if world_size == 1 or not gather_logits
-                else torch.zeros((eff_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
+                else torch.zeros((eff_full_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
 
         class _OverlayPool:
@@ -437,7 +440,7 @@ class DecoderScratch:
             overlay_slab=slab,
         )
 
-    def rows(self, tokens: int, *, logit_rows: int | None = None) -> DecoderScratch:
+    def rows(self, tokens: int, *, logit_rows: int | None = None, gather_logits: bool = True) -> DecoderScratch:
         """Return an offset-zero prefix view of this scratch for a smaller token capacity."""
         if type(tokens) is not int or not 0 < tokens <= self.embed_out.shape[0]:
             raise ValueError("DecoderScratch rows exceed allocated capacity")
@@ -458,14 +461,16 @@ class DecoderScratch:
 
         if eff_logit_rows is None:
             local_logits = self.local_logits
-            logits = self.logits
+            logits = local_logits if not gather_logits else self.logits
         else:
             local_logits = None if self.local_logits is None else self.local_logits[:eff_logit_rows]
             if self.logits is None:
                 logits = None
-            elif self.logits is self.local_logits:
+            elif not gather_logits or self.logits is self.local_logits:
                 logits = local_logits
             else:
+                if eff_logit_rows > self.logits.shape[0]:
+                    raise ValueError("DecoderScratch gathered logit_rows exceed allocated full logit capacity")
                 logits = self.logits[:eff_logit_rows]
 
         return DecoderScratch(
@@ -548,7 +553,7 @@ def _decoder_moe_reserve_sms(
     collective_sms: int,
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
-    if stream_overlap and mode != "prefill" and device.type == "cuda":
+    if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":
         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
@@ -610,7 +615,7 @@ def decoder_needs_tiered_prefill_acc(
     """Return True when offloaded MoE blocks will enter bound tiled prefill for ``tokens``."""
     if not decoder_weights_have_tiered_moe(weights):
         return False
-    if mode == "prefill":
+    if mode in ("prefill", "mixed"):
         return True
     for block in weights.blocks:
         if (
@@ -685,6 +690,7 @@ class PreparedMistral5Decoder:
         max_width: int = 1,
         checkpoint_export: bool = False,
         gdp_records: GDPMultiLayerRecords | None = None,
+        mixed_gdp_partitions: MixedGDPPartitions | None = None,
         compute_logits: bool = True,
         gather_logits: bool = True,
         activation_mode: str = "auto",
@@ -694,8 +700,12 @@ class PreparedMistral5Decoder:
         coordinator=None,
         context: ContextParallel | None = None,
     ) -> None:
-        if mode not in ("prefill", "decode", "verify"):
-            raise ValueError(f"PreparedMistral5Decoder mode must be 'prefill', 'decode', or 'verify', got {mode!r}")
+        if mode not in ("prefill", "decode", "verify", "mixed"):
+            raise ValueError(
+                f"PreparedMistral5Decoder mode must be 'prefill', 'decode', 'verify', or 'mixed', got {mode!r}"
+            )
+        if (mode == "mixed") != (mixed_gdp_partitions is not None):
+            raise ValueError("PreparedMistral5Decoder mode='mixed' requires mixed_gdp_partitions and vice versa")
         if not isinstance(workspace, ScratchArena):
             raise TypeError("PreparedMistral5Decoder requires workspace to be a ScratchArena")
         if stream_overlap:
@@ -926,7 +936,7 @@ class PreparedMistral5Decoder:
             emit_mxfp8_2=False,
         )
 
-        mqa_mode = "prefill" if mode == "prefill" else "decode"
+        mqa_mode = "prefill" if mode in ("prefill", "mixed") else "decode"
         mixer_mx_rows = (
             None
             if (not use_fused_mxfp8 or self.scratch.mixer_mx is None)
@@ -967,13 +977,20 @@ class PreparedMistral5Decoder:
                     max_width=max_width,
                     checkpoint_export=checkpoint_export,
                     records=layer_rec,
+                    mixed_partitions=mixed_gdp_partitions,
                     workspace=workspace,
                     encoded=mixer_mx_rows if mixer_emit_mxfp8 else None,
                     activation_mode=activation_mode,
                     runtime=runtime,
                     coordinator=coordinator,
                 )
-                if mode == "verify" and gdp_verify_plan is None:
+                if (
+                    (
+                        mode == "verify"
+                        or (mode == "mixed" and mixed_gdp_partitions is not None and mixed_gdp_partitions.decode_mode == "verify")
+                    )
+                    and gdp_verify_plan is None
+                ):
                     gdp_verify_plan = mixer.recurrent_plan
             else:
                 gdp_layer_idx = None
@@ -1224,8 +1241,8 @@ class PreparedMistral5Decoder:
         boundary_lens: torch.Tensor | None = None,
     ) -> None:
         """Commit accepted speculative verification steps across all GDP layers in one launch."""
-        if self.mode != "verify" or self.gdp_verify_plan is None:
-            raise RuntimeError("commit_gdp_speculation requires a decoder prepared in mode='verify'")
+        if self.gdp_verify_plan is None:
+            raise RuntimeError("commit_gdp_speculation requires a decoder prepared for speculative verification")
         rec = self.gdp_records if records is None else records
         if rec is None:
             raise ValueError("commit_gdp_speculation requires GDPMultiLayerRecords")
