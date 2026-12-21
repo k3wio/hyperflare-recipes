@@ -20,7 +20,11 @@
   verified from their model cards. Default preparation targets concurrency 8
   (max 16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
   (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
-  `--mtp-draft-tokens`).
+  `--mtp-draft-tokens`). Prefill chunk capacities above 256 split into
+  non-terminal `prefill` graphs (which preserve last-token hidden states and
+  MTP cache absorption while eliding `lm_head` and sampling) and
+  `terminal_prefill` graphs, keeping `prefill256` as a single always-sampling
+  bucket.
 - **Backbone architecture and precision:**
   - **Nano:** 72 sublayers (`n_layers=72`, `dim=3072`) fused into 40 blocks
     combining 32 Gated DeltaProduct (GDP, 24 heads, `qk_head_dim=128`,

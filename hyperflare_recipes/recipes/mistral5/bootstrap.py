@@ -34,9 +34,11 @@ from hyperflare_recipes.components.grammar_delivery import (
     resolve_grammar_delivery,
 )
 from hyperflare_recipes.components.maintenance import PreparedMaintenance as StateMaintenance
+from hyperflare_recipes.components.packed_prefill import has_terminal_prefill_op
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
+from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from hyperflare_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
     PreparedSpeculativeCommit,
@@ -65,7 +67,14 @@ from ignition.components.grammar_delivery import (
     publish_grammar_proposals,
     publish_single_token_grammar_proposals,
 )
-from ignition.components.sampling import ERROR, RUNNING, AdmissionBuffers, DeviceRequestState, PreparedSampling
+from ignition.components.sampling import (
+    ERROR,
+    RUNNING,
+    AdmissionBuffers,
+    DeviceRequestState,
+    PreparedCompletion,
+    PreparedSampling,
+)
 from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
@@ -143,6 +152,16 @@ _SIDE_STREAM_PURPOSE = "mistral5-shortcut-moe"
 
 def _default_parameters() -> Mistral5Parameters:
     return replace(RECIPE.parameters, max_concurrency=4)
+
+
+def _terminal_prefill_capacities(
+    prefill_caps: tuple[int, ...],
+    *,
+    has_terminal_op: bool | None = None,
+) -> tuple[int, ...]:
+    """Return prefill capacities above 256 that split into non-terminal and terminal_prefill graphs."""
+    resolved = has_terminal_prefill_op() if has_terminal_op is None else bool(has_terminal_op)
+    return terminal_prefill_capacities(prefill_caps, has_terminal_op=resolved)
 
 
 def _sample_rows(config: PreparationConfig, slots: int) -> int:
@@ -968,7 +987,7 @@ class _Mistral5Batch:
 
 
 class _PreparedTextGeneration:
-    """Execute validated Mistral 5 prefill or decode, commit token counters, and sample."""
+    """Execute validated Mistral 5 prefill or decode, commit token counters, and optionally sample."""
 
     def __init__(
         self,
@@ -986,13 +1005,17 @@ class _PreparedTextGeneration:
         name: str,
         vision_state: VisionState | None = None,
         grammar_delivery=None,
+        sample: bool = True,
     ) -> None:
         self.decoder = decoder
         self.batch = batch
         self.pool = pool
         self.sequence = sequence
         self.vision_state = vision_state
-        self.grammar_delivery = resolve_grammar_delivery(batch.requests, grammar_delivery)
+        self.sample = bool(sample)
+        self.grammar_delivery = (
+            None if not self.sample else resolve_grammar_delivery(batch.requests, grammar_delivery)
+        )
         device = batch.requests.generation.device
         val_buf = torch.zeros((1, max(8, 2 * batch.capacity)), dtype=torch.bfloat16, device=device)
         self.validation = PreparedAllReduce(
@@ -1004,32 +1027,46 @@ class _PreparedTextGeneration:
             name=f"{name}.validation",
         )
         self.validation.functional(session=session)
-        assert decoder.scratch.logits is not None
+        self.sampling: PreparedSampling | None = None
+        self.completion_recorder: PreparedCompletion | None = None
         rows = batch.rows
-        self.sampling = PreparedSampling(
-            decoder.scratch.logits,
-            batch.requests,
-            batch.inputs.row_slot_ids[:rows],
-            batch.inputs.row_generations[:rows],
-            batch.inputs.live_rows,
-            completion,
-            frame,
-            sequence,
-            sample_enabled=batch.inputs.sample_enabled[:rows],
-            grammar_delivery=False if self.grammar_delivery is None else self.grammar_delivery,
-        )
-        self.sampling.prepare()
-        prepare_sampling_broadcast(
-            self.sampling,
-            runtime=vocabulary_runtime,
-            session=session,
-            coordinator=coordinator,
-            name=f"{name}.sampling",
-        )
-        self.sampling.functional(session=session)
+        if self.sample:
+            assert decoder.scratch.logits is not None
+            self.sampling = PreparedSampling(
+                decoder.scratch.logits,
+                batch.requests,
+                batch.inputs.row_slot_ids[:rows],
+                batch.inputs.row_generations[:rows],
+                batch.inputs.live_rows,
+                completion,
+                frame,
+                sequence,
+                sample_enabled=batch.inputs.sample_enabled[:rows],
+                grammar_delivery=False if self.grammar_delivery is None else self.grammar_delivery,
+            )
+            self.sampling.prepare()
+            prepare_sampling_broadcast(
+                self.sampling,
+                runtime=vocabulary_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.sampling",
+            )
+            self.sampling.functional(session=session)
+        else:
+            self.completion_recorder = PreparedCompletion(
+                batch.requests,
+                batch.inputs.row_slot_ids[:rows],
+                batch.inputs.row_generations[:rows],
+                batch.inputs.live_rows,
+                completion,
+                frame,
+                sequence,
+            )
+            self.completion_recorder.prepare()
         self._save_donor_opts: dict[str, object] | None = None
         self._save_donor_prog = None
-        if pool.include_donor_indices:
+        if getattr(pool, "include_donor_indices", False):
             assert batch.metadata.logit_row_indices is not None
             self._save_donor_grid = (batch.rows, DONOR_TOPK // 256, 1)
             self._save_donor_opts = dict(TOPK=DONOR_TOPK, BLOCK_K=256, num_warps=4)
@@ -1054,15 +1091,19 @@ class _PreparedTextGeneration:
         *,
         draft_tables: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run forward + sampling; returns ``(final_hidden, active, start_positions, safe_slots)``."""
+        """Run forward and either sample or record consumption; returns ``(final_hidden, active, start_positions, safe_slots)``."""
         validation_input, present = self.batch.validate(draft_tables=draft_tables)
         totals = self.validation(validation_input)
         active, start_positions, safe_slots = self.batch.begin(totals, present)
         embed_out = self.decoder.embedding()
         if self.vision_state is not None:
             self.vision_state.inject(self.batch.metadata, embed_out)
-        logits, final_hidden = self.decoder.forward_embeddings(embed_out)
-        assert logits is not None
+        logits, final_hidden = self.decoder.forward_embeddings(
+            embed_out,
+            compute_logits=self.sample,
+        )
+        # Always persist selected last-token hidden state and donor indices so cross-chunk
+        # MTP absorption and mid-prefill snapshots observe exact continuation state.
         active_i32 = active.to(torch.int32)
         save_hidden(
             self.decoder.scratch.selected_hidden,
@@ -1088,16 +1129,21 @@ class _PreparedTextGeneration:
                 **self._save_donor_opts,
             )
         self.batch.finish()
-        if self.grammar_delivery is not None:
-            publish_single_token_grammar_proposals(
-                self.batch.requests,
-                self.batch.inputs.row_slot_ids[: self.batch.rows],
-                self.batch.inputs.row_generations[: self.batch.rows],
-                self.batch.inputs.live_rows,
-                self.sequence,
-                grammar_delivery=self.grammar_delivery,
-            )
-        self.sampling.run(logits)
+        if self.sample:
+            assert logits is not None and self.sampling is not None
+            if self.grammar_delivery is not None:
+                publish_single_token_grammar_proposals(
+                    self.batch.requests,
+                    self.batch.inputs.row_slot_ids[: self.batch.rows],
+                    self.batch.inputs.row_generations[: self.batch.rows],
+                    self.batch.inputs.live_rows,
+                    self.sequence,
+                    grammar_delivery=self.grammar_delivery,
+                )
+            self.sampling.run(logits)
+        else:
+            assert self.completion_recorder is not None
+            self.completion_recorder()
         return final_hidden, active, start_positions, safe_slots
 
     def __call__(self) -> None:
@@ -2946,12 +2992,15 @@ def _prepare_rank_body(
 
     forwards: dict[str, object] = {}
     signatures: dict[str, GraphSignature] = {}
-    prefill_decoders: dict[int, tuple[PreparedMistral5Decoder, _Mistral5Batch, _PreparedTextGeneration]] = {}
+    prefill_decoders: dict[
+        int, tuple[PreparedMistral5Decoder, _Mistral5Batch, dict[str, _PreparedTextGeneration]]
+    ] = {}
     decode_decoders: dict[int, PreparedMistral5Decoder] = {}
     speculative_rounds: list[_PreparedSpeculativeRound] = []
     zero_scratch_tensors: list[torch.Tensor] = []
 
     graph_modes = serving_modes(config.mtp, config.mtp_only)
+    terminal_caps = frozenset(_terminal_prefill_capacities(config.prefill_capacities))
     steer_field = ("steering_scales",) if has_steering else ()
     base_prefill_fields = (
         "request_state_rows",
@@ -2990,7 +3039,7 @@ def _prepare_rank_body(
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
 
     graph_count = (
-        len(graph_modes) * (len(config.prefill_capacities) + 4 * len(config.batch_capacities))
+        len(graph_modes) * (len(config.prefill_capacities) + len(terminal_caps) + 4 * len(config.batch_capacities))
         + (len(config.batch_capacities) if False in graph_modes else 0)
         + (len(config.speculative_shapes) if config.mtp else 0)
         + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
@@ -3109,38 +3158,43 @@ def _prepare_rank_body(
                 validate_prefill=None if vision_state is None else vision_state.validate_prefill,
                 shards=dcp_shards,
             )
-            generation = _PreparedTextGeneration(
-                decoder,
-                batch,
-                pool,
-                completion,
-                frame,
-                sequence,
-                runtime=collective,
-                vocabulary_runtime=vocabulary_collective,
-                coordinator=coordinator,
-                session=session,
-                name=f"prefill{cap}.gen",
-                vision_state=vision_state,
-                grammar_delivery=grammar_delivery,
-            )
-            prefill_decoders[cap] = (decoder, batch, generation)
+            generations: dict[str, _PreparedTextGeneration] = {}
+            for graph_kind, sample in prefill_variants("prefill", cap, terminal_caps):
+                generations[graph_kind] = _PreparedTextGeneration(
+                    decoder,
+                    batch,
+                    pool,
+                    completion,
+                    frame,
+                    sequence,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{graph_kind}{cap}.gen",
+                    vision_state=vision_state,
+                    grammar_delivery=grammar_delivery,
+                    sample=sample,
+                )
+            prefill_decoders[cap] = (decoder, batch, generations)
 
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             for cap in reversed(config.prefill_capacities):
-                _, _, generation = prefill_decoders[cap]
-                name = f"prefill{cap}" + suffix
-                fwd: object = generation
-                fields = list(base_prefill_fields)
-                if enabled:
-                    assert spec_ctx is not None
-                    fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
-                    if has_paged_mtp:
-                        fields.append("draft_page_tables")
-                if vision_state is not None:
-                    fields.extend(("vision_token_indices", "vision_feature_slot"))
-                add(name, fwd, "prefill", 1, cap, fields, enabled=enabled)
+                _, _, generations = prefill_decoders[cap]
+                for graph_kind, _ in prefill_variants("prefill", cap, terminal_caps):
+                    generation = generations[graph_kind]
+                    name = f"{graph_kind}{cap}" + suffix
+                    fwd: object = generation
+                    fields = list(base_prefill_fields)
+                    if enabled:
+                        assert spec_ctx is not None
+                        fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
+                        if has_paged_mtp:
+                            fields.append("draft_page_tables")
+                    if vision_state is not None:
+                        fields.extend(("vision_token_indices", "vision_feature_slot"))
+                    add(name, fwd, graph_kind, 1, cap, fields, enabled=enabled)
 
             if not enabled:
                 for b_cap in config.batch_capacities:

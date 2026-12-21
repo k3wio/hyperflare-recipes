@@ -1248,8 +1248,15 @@ class PreparedMistral5Decoder:
         *,
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
+        compute_logits: bool | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings."""
+        """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings.
+
+        When ``metadata.logit_row_indices`` is present, last-token hidden rows are always
+        gathered into ``scratch.selected_hidden`` before ``compute_logits`` decides whether
+        to run ``lm_head``, preserving continuation ``last_hidden`` state on non-terminal
+        prefill chunks.
+        """
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
         meta = self.metadata
@@ -1380,8 +1387,6 @@ class PreparedMistral5Decoder:
             shortcut_in = None if next_second is None else next_second[0]
 
         final_hidden = mixer_in
-        if self.lm_head is None:
-            return None, final_hidden
         if meta.logit_row_indices is not None:
             assert self._gather_compiled is not None
             launch_triton(
@@ -1391,6 +1396,12 @@ class PreparedMistral5Decoder:
                 self._gather_grid,
                 **self._gather_options,
             )
+        emit_logits = (self.lm_head is not None) if compute_logits is None else bool(compute_logits)
+        if not emit_logits:
+            return None, final_hidden
+        if self.lm_head is None:
+            raise ValueError("PreparedMistral5Decoder cannot compute logits without an lm_head projection")
+        if meta.logit_row_indices is not None:
             logits = self.lm_head(scratch.selected_hidden)
         else:
             logits = self.lm_head(final_hidden)
@@ -1410,6 +1421,7 @@ class PreparedMistral5Decoder:
         *,
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
+        compute_logits: bool | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run embedding lookup followed by the decoder backbone and optional FP32 ``lm_head``."""
         if metadata is not None and metadata is not self.metadata:
@@ -1418,7 +1430,12 @@ class PreparedMistral5Decoder:
         if token_ids is not None and token_ids is not meta.token_ids:
             meta.token_ids.copy_(token_ids)
         embed_out = self.embedding()
-        return self.forward_embeddings(embed_out, metadata=meta, gdp_records=gdp_records)
+        return self.forward_embeddings(
+            embed_out,
+            metadata=meta,
+            gdp_records=gdp_records,
+            compute_logits=compute_logits,
+        )
 
 
 __all__ = [
