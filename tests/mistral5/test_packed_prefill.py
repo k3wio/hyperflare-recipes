@@ -1663,7 +1663,7 @@ def test_packed_prefill_generation_and_absorb_packed_cudagraph_cuda() -> None:
     # Verify DCP WORLD=2 ownership sharding in absorb_packed (rank 0 owns even draft_pos, rank 1 owns odd).
     for rank in (0, 1):
         mtp._dcp_world = 2
-        mtp._dcp_rank_index = torch.tensor([rank], dtype=torch.int32, device=device)
+        mtp._dcp_rank_index = torch.tensor([rank], dtype=torch.int64, device=device)
         mtp._pack_absorb_packed_cache.clear()
         prev_buf = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
         prev_buf[1].copy_(prev_lane1_hidden)

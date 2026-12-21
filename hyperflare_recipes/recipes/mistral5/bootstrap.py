@@ -1057,7 +1057,7 @@ class _Mistral5Batch:
             live = offsets < ends[-1]
             within = (offsets - starts[row_idx]).to(torch.int64)
             pos = positions[row_idx] + within
-            meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
+            torch.index_select(meta.sparse_mqa.page_table, 0, row_idx, out=meta.sparse_mqa.token_page_table)
             if self.shards is None:
                 page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
                 phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
